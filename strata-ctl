@@ -1,0 +1,461 @@
+#!/bin/sh
+# strata-ctl — manage the Strata server (pure server control, no pi).
+#
+#   strata-ctl up      [PORT]   start the server if /health does not answer,
+#                               wait up to 15 minutes for it, and exit; the
+#                               sampling env vars below are applied to the
+#                               server's shared-settings file first
+#   strata-ctl status  [PORT]   default; readiness, busy/queued, pid, uptime,
+#                               log path, shared settings, context check
+#   strata-ctl stop    [PORT]   graceful stop: SIGINT (the server's Ctrl+C),
+#                               escalate to TERM, then KILL; frees the port
+#   strata-ctl restart [PORT]   stop (if running), then up
+#   strata-ctl logs    [PORT]   tail the serve log (Ctrl+C detaches)
+#   strata-ctl key     [PORT]   print the server API key (generates it if
+#                               missing); stored at
+#                               ~/Library/Application Support/Strata/api-keys/
+#
+# PORT defaults to $STRATA_PORT, then 8080 (strata-up and strata-tel read
+# $PORT, default 8080 — the same split as the splash trio).
+#
+# Server identity (env vars):
+#   STRATA_HOME   the Strata install, default ~/.tools/strata
+#   STRATA_MODEL  the run config tag; the config is $STRATA_HOME/strata-<tag>.json
+#                 (setup.sh writes strata-<family-tag>-<pack>.json, e.g.
+#                 strata-unsloth-ud-q4_k_xl.json). Unset: the single strata-*.json
+#                 config in $STRATA_HOME is used, so one installed model needs
+#                 nothing set.
+#   STRATA_API_KEY if set, the key the server runs with; else the per-port key
+#                 file (strata-ctl key), so the key is always knowable
+#
+# Sampling (server-side is the source of truth): up applies these env vars to
+# $STRATA_HOME/strata-<tag>.shared-settings.json BEFORE start, only the ones
+# that are set and differ (idempotent; the server persists POST /settings to
+# the same file, so both paths agree):
+#   TEMPERATURE    e.g. 1.0
+#   TOP_P          e.g. 0.95
+#   TOP_K          e.g. 40
+#   SEED           e.g. 42
+#   MAX_TOKENS     e.g. 32768
+#   REASONING_EFFORT none|low|medium|high
+#
+# Any other exported STRATA_* / STRATA_METAL_* var (arena size, prompt chunk,
+# spec window, HC_Q8, ...) is inherited by the spawned server as is.
+#
+# Context: unlike splash's --max-context flag, the context limit lives in the
+# run config (strata-<tag>.json's --max-context arg, written by Strata's
+# setup.sh). status compares the config against the live engine and reports a
+# mismatch; a change means editing the config (or re-running Strata's
+# ./setup.sh --setup) plus a restart.
+#
+# State lives in $HOME/Library/Logs/strata/ next to the server log:
+#   serve-<port>.log  server output (up writes it)
+#   serve-<port>.pid  written by up on start, removed by stop
+# A missing or stale pid file is fine: status and stop fall back to
+# whatever process is listening on the port, so a server started before the
+# pid file existed (like one orphaned after a terminal restart) is still
+# fully manageable.
+
+set -u
+
+STRATA_CTL_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+PORT="${STRATA_PORT:-8080}"
+LOG_DIR="$HOME/Library/Logs/strata"
+
+STRATA_HOME="${STRATA_HOME:-$HOME/.tools/strata}"
+STRATA_MODEL="${STRATA_MODEL:-}"
+
+TEMPERATURE="${TEMPERATURE:-}"
+TOP_P="${TOP_P:-}"
+TOP_K="${TOP_K:-}"
+SEED="${SEED:-}"
+MAX_TOKENS="${MAX_TOKENS:-}"
+REASONING_EFFORT="${REASONING_EFFORT:-}"
+
+usage() {
+    sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'
+    exit 1
+}
+
+cmd=${1:-status}
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+    -h|--help|help) usage ;;
+esac
+
+[ $# -le 1 ] || { echo "strata-ctl: $cmd takes at most a PORT" >&2; exit 1; }
+[ $# -eq 1 ] && PORT=$1
+
+LOG_FILE="$LOG_DIR/serve-${PORT}.log"
+PID_FILE="$LOG_DIR/serve-${PORT}.pid"
+KEY_DIR="$HOME/Library/Application Support/Strata/api-keys"
+BASE_URL="http://127.0.0.1:${PORT}"
+
+# The server's API key: $STRATA_API_KEY if set, else a per-port key file,
+# generated once. We pass --api-key explicitly (instead of relying on the
+# server reading STRATA_API_KEY itself) so the key is always knowable via
+# `strata-ctl key`.
+api_key_for() {
+    if [ -n "${STRATA_API_KEY:-}" ]; then
+        echo "$STRATA_API_KEY"
+        return
+    fi
+    key_file="$KEY_DIR/$PORT"
+    if [ ! -s "$key_file" ]; then
+        mkdir -p "$KEY_DIR"
+        umask 077
+        openssl rand -hex 16 >"$key_file"
+    fi
+    cat "$key_file"
+}
+
+listener_pid() {
+    lsof -nP -tiTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | head -n 1
+}
+
+# The process that owns the server: the port listener is the ground truth;
+# the pid file covers the window before the port opens (the first load,
+# which takes minutes on a cold Mac).
+find_pid() {
+    pid=$(listener_pid)
+    if [ -n "$pid" ]; then echo "$pid"; return 0; fi
+    if [ -f "$PID_FILE" ]; then
+        pid=$(cat "$PID_FILE" 2>/dev/null)
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            echo "$pid"; return 0
+        fi
+    fi
+    return 1
+}
+
+# /health answers without auth as soon as the server process is up (the model
+# may still be loading; that is normal for several minutes on a cold start).
+ready() { curl -sf -m 2 "$BASE_URL/health" >/dev/null 2>&1; }
+
+# The run configs in $STRATA_HOME (shared-settings files are the server's
+# and .bak files are Strata's setup backups — neither is a config).
+list_configs() {
+    for f in "$STRATA_HOME"/strata-*.json; do
+        [ -f "$f" ] || continue
+        case "$f" in *.shared-settings.json|*.bak) continue ;; esac
+        echo "$f"
+    done
+}
+
+# The run config's base name (strata-<tag>.json), or die. $STRATA_MODEL wins;
+# otherwise the single strata-*.json in $STRATA_HOME is used.
+resolve_config() {
+    if [ -n "$STRATA_MODEL" ]; then
+        cfg="strata-${STRATA_MODEL}.json"
+        [ -f "$STRATA_HOME/$cfg" ] || {
+            echo "strata-ctl: no config $STRATA_HOME/$cfg (STRATA_MODEL=$STRATA_MODEL)" >&2
+            echo "  the config tag is the file's stem minus 'strata-' (see: ls $STRATA_HOME/strata-*.json)" >&2
+            return 1
+        }
+        echo "$cfg"
+        return 0
+    fi
+    found=$(list_configs | sort)
+    count=$(printf '%s\n' "$found" | grep -c . 2>/dev/null || true)
+    if [ "${count:-0}" -eq 1 ]; then
+        echo "${found##*/}"
+        return 0
+    fi
+    if [ "${count:-0}" -eq 0 ]; then
+        echo "strata-ctl: no strata-*.json config in $STRATA_HOME" >&2
+        if [ ! -d "$STRATA_HOME" ]; then
+            echo "  the Strata install is missing — run the one-time install first (see the strata-tel README)" >&2
+        else
+            echo "  set STRATA_MODEL=<tag> or install a model (Strata's ./setup.sh --setup)" >&2
+        fi
+        return 1
+    fi
+    echo "strata-ctl: several run configs in $STRATA_HOME; set STRATA_MODEL=<tag>:" >&2
+    printf '%s\n' "$found" | sed 's/^/  /' >&2
+    return 1
+}
+
+# The sampling knobs are the server's shared Chat settings. The file next to
+# the run config is the canonical store (the server loads it at start and
+# persists POST /settings to it), so up merges only what is set and differs.
+shared_settings_file() {
+    # $1 = the config's base name
+    echo "$STRATA_HOME/${1%.json}.shared-settings.json"
+}
+
+apply_shared_settings() {
+    # $1 = the config's base name
+    file=$(shared_settings_file "$1")
+    TEMPERATURE="$TEMPERATURE" TOP_P="$TOP_P" TOP_K="$TOP_K" SEED="$SEED" \
+    MAX_TOKENS="$MAX_TOKENS" REASONING_EFFORT="$REASONING_EFFORT" \
+    python3 - "$file" <<'PYEOF' || { echo "strata-ctl: failed to update shared settings" >&2; return 1; }
+import json, os, sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+wanted = {}
+for key, env, kind in (
+    ("temperature", "TEMPERATURE", float),
+    ("top_p", "TOP_P", float),
+    ("top_k", "TOP_K", int),
+    ("seed", "SEED", int),
+    ("max_tokens", "MAX_TOKENS", int),
+    ("reasoning_effort", "REASONING_EFFORT", str),
+):
+    raw = os.environ.get(env)
+    if raw:
+        try:
+            value = kind(raw) if kind is not str else raw.strip()
+        except ValueError:
+            raise SystemExit(f"{env}={raw!r} is not a {kind.__name__}")
+        if key == "reasoning_effort" and value not in ("none", "low", "medium", "high"):
+            raise SystemExit(f"REASONING_EFFORT must be none|low|medium|high (got {value!r})")
+        wanted[key] = value
+
+current = {}
+if path.exists():
+    try:
+        loaded = json.loads(path.read_text())
+        if isinstance(loaded, dict):
+            current = loaded
+    except (OSError, ValueError):
+        current = {}  # a torn file is rebuilt; the server would refuse it anyway
+
+merged = dict(current)
+merged.update(wanted)
+if merged == current:
+    print(f"shared settings {path} (unchanged)")
+    raise SystemExit(0)
+
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_text(json.dumps(merged, indent=1), encoding="utf-8")  # the server's own format
+changed = " ".join(f"{k}={merged[k]}" for k in sorted(wanted))
+print(f"shared settings {path}: {changed}")
+PYEOF
+}
+
+do_up() {
+    cfg_name=$(resolve_config) || return 1
+    if ready; then
+        # The server outlives the terminal, so the everyday `up` finds it
+        # already running: the sampling env vars still get applied (idempotent)
+        # — the running server picks them up on the next restart (or live via
+        # POST /settings).
+        out=$(apply_shared_settings "$cfg_name") || return 1
+        case "$out" in
+            *unchanged*) : ;;
+            *)
+                echo "$out"
+                echo "  the running server applies shared settings on restart: strata-ctl restart $PORT"
+                ;;
+        esac
+        echo "server already ready on :$PORT"
+        return 0
+    fi
+    [ -d "$STRATA_HOME" ] || {
+        echo "strata-ctl: $STRATA_HOME is missing — run the one-time install first (see the strata-tel README)" >&2
+        return 1
+    }
+    [ -x "$STRATA_HOME/.venv/bin/python" ] || {
+        echo "strata-ctl: $STRATA_HOME/.venv is missing — run Strata's ./setup.sh in $STRATA_HOME first" >&2
+        return 1
+    }
+    echo "starting strata ($cfg_name) on :$PORT ..."
+    apply_shared_settings "$cfg_name" || return 1
+    mkdir -p "$LOG_DIR"
+    # The config is resolved from cwd by the server, so spawn from $STRATA_HOME;
+    # exec keeps $! the server's own pid. Exported STRATA_* / STRATA_METAL_*
+    # vars ride through in the environment.
+    ( cd "$STRATA_HOME" && exec nohup .venv/bin/python serve/server.py \
+        --engine strata --config "$cfg_name" --port "$PORT" \
+        --api-key "$(api_key_for)" >>"$LOG_FILE" 2>&1 ) &
+    server_pid=$!
+    printf '%s\n' "$server_pid" >"$PID_FILE"
+    printf 'waiting for ready (pid %s; log %s; stop with strata-ctl stop; a cold first load takes a few minutes) ' "$server_pid" "$LOG_FILE"
+    up_ready=0
+    i=0
+    while [ $i -lt 450 ]; do  # up to 15 minutes: the first load is slow on a cold Mac
+        if ready; then up_ready=1; break; fi
+        if ! kill -0 "$server_pid" 2>/dev/null; then
+            echo
+            echo "strata-ctl: server process died; last log lines:" >&2
+            tail -15 "$LOG_FILE" >&2
+            if tail -n 50 "$LOG_FILE" 2>/dev/null | grep -q "STRATA_METAL_IGNORE_REPACK"; then
+                echo "  the engine refused to start: a model repack is still running beside it." >&2
+                echo "  wait for it to finish, or really start: STRATA_METAL_IGNORE_REPACK=1 strata-ctl up $PORT" >&2
+            fi
+            exit 1
+        fi
+        printf '.'
+        sleep 2
+        i=$((i + 1))
+    done
+    echo
+    [ $up_ready -eq 1 ] || { echo "strata-ctl: server not ready after 15 minutes; see $LOG_FILE" >&2; exit 1; }
+    echo "server ready on :$PORT"
+}
+
+# The live /status (authed): busy, queued, and while busy the in-flight
+# counters the plain /status adds.
+live_status() {
+    curl -sf -m 5 -H "Authorization: Bearer $(api_key_for)" "$BASE_URL/status" 2>/dev/null
+}
+
+# The engine's effective context from /metrics (no vision needed for this).
+live_max_context() {
+    curl -sf -m 5 -H "Authorization: Bearer $(api_key_for)" "$BASE_URL/metrics" 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("engine",{}).get("max_context",""))' 2>/dev/null
+}
+
+do_status() {
+    pid=$(find_pid) || {
+        echo "port :$PORT  not running (no listener, no live pid file)"
+        cfg=$(resolve_config 2>/dev/null) && echo "config $STRATA_HOME/$cfg"
+        [ -f "$LOG_FILE" ] && echo "log    $LOG_FILE"
+        return 0
+    }
+    if ready; then state="READY"; else state="loading / not ready yet"; fi
+    echo "port   :$PORT  $state"
+    echo "pid    $pid"
+    echo "since  $(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/ *$//')"
+    echo "mem    $(( $(ps -o rss= -p "$pid" 2>/dev/null | tr -d ' ') / 1024 )) MB rss"
+    echo "log    $LOG_FILE"
+
+    cfg=$(resolve_config 2>/dev/null)
+    [ -n "$cfg" ] && echo "config $cfg"
+
+    if [ "$state" = "READY" ]; then
+        st=$(live_status)
+        if [ -n "$st" ]; then
+            parsed=$(printf '%s' "$st" | \
+                python3 -c 'import json,sys; s=json.load(sys.stdin); print(s.get("busy",False), s.get("queued",0))' 2>/dev/null)
+        else
+            parsed=""
+        fi
+        if [ -n "$parsed" ]; then
+            busy=${parsed%% *}
+            queued=${parsed#* }
+            echo "busy   $busy  queued $queued"
+            if [ "$busy" = "True" ]; then
+                # The Monitor's live view: state, prompt progress, decode rate.
+                curl -sf -m 5 -H "Authorization: Bearer $(api_key_for)" "$BASE_URL/metrics" 2>/dev/null \
+                    | python3 -c '
+import json, sys
+live = json.load(sys.stdin).get("live", {})
+def k(v):
+    return f"{v / 1000:.1f}K" if isinstance(v, (int, float)) else "?"
+parts = [live.get("state", "?")]
+pr, pt = live.get("prompt_read"), live.get("prompt_total")
+if pr is not None:
+    parts.append("prompt " + k(pr) + "/" + k(pt) + " tok")
+if isinstance(live.get("tok_s"), (int, float)):
+    parts.append("@ " + str(live["tok_s"]) + " tok/s")
+gen = live.get("generated")
+if isinstance(gen, (int, float)):
+    parts.append("generated " + k(gen))
+print("live   " + "  ".join(parts))' 
+            fi
+        fi
+        # Shared sampling settings: what the server applies to requests with
+        # no per-request field of their own (the file the server persists).
+        file=$(shared_settings_file "$cfg")
+        sample=""
+        if [ -f "$file" ]; then
+            sample=$(python3 -c '
+import json, sys
+settings = json.load(open(sys.argv[1]))
+print(", ".join(key + "=" + str(settings[key]) for key in sorted(settings)))' "$file" 2>/dev/null)
+        fi
+        if [ -n "$sample" ]; then
+            echo "sample $sample"
+        else
+            echo "sample (none set)"
+        fi
+        # Context check: the limit lives in the run config, not a flag.
+        want=$(python3 -c '
+import json, sys
+args = json.load(open(sys.argv[1])).get("args", [])
+for i, a in enumerate(args):
+    if a == "--max-context" and i + 1 < len(args):
+        print(args[i + 1])
+        break
+' "$STRATA_HOME/$cfg" 2>/dev/null)
+        if [ -n "$want" ]; then
+            live_ctx=$(live_max_context)
+            if [ -n "$live_ctx" ] && [ "$live_ctx" != "$want" ]; then
+                echo "ctx    config says $want, engine runs $live_ctx — restart after the change takes effect"
+            fi
+        fi
+    fi
+    return 0
+}
+
+do_stop() {
+    pid=$(find_pid) || {
+        echo "port :$PORT  not running; nothing to stop"
+        rm -f "$PID_FILE"
+        return 0
+    }
+    children=$(pgrep -P "$pid" 2>/dev/null | tr '\n' ' ')
+    echo "stopping pid $pid${children:+ (engine: $children)}"
+    kill -INT "$pid" 2>/dev/null || true
+    i=0
+    while [ $i -lt 60 ] && kill -0 "$pid" 2>/dev/null; do
+        # the server stops on Ctrl+C (SIGINT); escalate if it stalls.
+        [ $i -eq 10 ] && { echo "  still up after SIGINT -> SIGTERM"; kill -TERM "$pid" 2>/dev/null || true; }
+        [ $i -eq 30 ] && { echo "  still up after SIGTERM -> SIGKILL"; kill -KILL "$pid" 2>/dev/null || true; }
+        sleep 1
+        i=$((i + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "strata-ctl: pid $pid survived SIGKILL; giving up" >&2
+        exit 1
+    fi
+    # The server is supposed to reap its engine child; make sure the port
+    # really is free, and sweep anything it left behind.
+    for c in $children; do
+        if kill -0 "$c" 2>/dev/null; then
+            echo "stopping leftover engine child $c"
+            kill -TERM "$c" 2>/dev/null || true
+            j=0
+            while [ $j -lt 10 ] && kill -0 "$c" 2>/dev/null; do sleep 1; j=$((j + 1)); done
+            kill -KILL "$c" 2>/dev/null || true
+        fi
+    done
+    leftover=$(listener_pid)
+    if [ -n "$leftover" ]; then
+        echo "port :$PORT still held by pid $leftover; stopping it too"
+        kill -TERM "$leftover" 2>/dev/null || true
+        j=0
+        while [ $j -lt 10 ] && kill -0 "$leftover" 2>/dev/null; do sleep 1; j=$((j + 1)); done
+        kill -KILL "$leftover" 2>/dev/null || true
+    fi
+    rm -f "$PID_FILE"
+    if ready; then
+        echo "strata-ctl: port :$PORT is still answering /health" >&2
+        exit 1
+    fi
+    echo "stopped; port :$PORT is free"
+}
+
+do_logs() {
+    [ -f "$LOG_FILE" ] || { echo "strata-ctl: no log at $LOG_FILE yet" >&2; exit 1; }
+    exec tail -n 20 -f "$LOG_FILE"
+}
+
+do_key() {
+    [ $# -le 1 ] || { echo "strata-ctl: key takes at most a PORT" >&2; exit 1; }
+    [ $# -eq 1 ] && PORT=$1
+    api_key_for
+}
+
+case "$cmd" in
+    status) do_status ;;
+    up) do_up ;;
+    stop) do_stop ;;
+    restart) do_stop; do_up ;;
+    logs) do_logs ;;
+    key) do_key ;;
+    *) echo "strata-ctl: unknown command: $cmd (try: strata-ctl help)" >&2; exit 1 ;;
+esac

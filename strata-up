@@ -1,0 +1,200 @@
+#!/bin/sh
+# strata-up — everyday launcher for Strata + pi.
+#
+# One command: resolve the run config, write the Strata provider + API key
+# into pi's models.json, make sure the Strata server is up on $PORT
+# (delegated to strata-ctl up, which applies the sampling env vars to the
+# server's shared settings first), and exec pi wired to it.
+#
+# Keys (env vars):
+#   PORT             server port, default 8080 (splash keeps 8100 — they run
+#                    side by side)
+#   STRATA_HOME      the Strata install, default ~/.tools/strata
+#   STRATA_MODEL     the run config tag (strata-<tag>.json's stem minus
+#                    'strata-'); unset = the single config in $STRATA_HOME
+#   TEMPERATURE / TOP_P / TOP_K / SEED / MAX_TOKENS / REASONING_EFFORT
+#                    sampling — server-side truth, applied by strata-ctl up
+#                    to strata-<tag>.shared-settings.json (nothing sampling
+#                    is written into models.json; the server's shared
+#                    settings win over nothing, per-request fields over all)
+#   THINKING         pi thinking level: off|minimal|low|medium|high|xhigh|max,
+#                    default medium
+#   PI_PROVIDER_NAME provider entry in models.json, default Strata
+#
+# API key: the server always runs with its per-port key (strata-ctl key,
+# stored under ~/Library/Application Support/Strata/api-keys/); strata-up
+# writes that key into models.json so pi/scout authenticate against it.
+#
+# The model id in models.json is the run config's model_name — the id the
+# server reports in /v1/models. If a live server serves a different model,
+# strata-up restarts it (the same check splash-up does).
+#
+# Extra arguments are passed to pi:  strata-up --continue
+#
+# NOTE: the server outlives this script and terminal; manage it with
+# strata-ctl (status / stop / restart / logs).
+
+set -u
+
+die() { echo "strata-up: $*" >&2; exit 1; }
+
+PORT="${PORT:-8080}"
+STRATA_HOME="${STRATA_HOME:-$HOME/.tools/strata}"
+STRATA_MODEL="${STRATA_MODEL:-}"
+THINKING="${THINKING:-medium}"
+PI_PROVIDER_NAME="${PI_PROVIDER_NAME:-Strata}"
+
+STRATA_CTL_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+MODELS_JSON="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/models.json"
+
+# --- 0. Resolve the run config: tag, model id, vision ---------------------
+# One python pass (same rules as strata-ctl): $STRATA_MODEL wins, else the
+# single strata-*.json config in $STRATA_HOME (shared-settings/.bak files
+# are not configs). Prints: config base name, model_name, vision (0/1).
+resolved=$(STRATA_HOME="$STRATA_HOME" STRATA_MODEL="$STRATA_MODEL" python3 - <<'PYEOF' || die "no usable run config (see the error above)"
+import glob, json, os, sys
+
+home, model = os.environ["STRATA_HOME"], os.environ.get("STRATA_MODEL", "")
+def die(msg):
+    print(f"strata-up: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+if model:
+    cfg = os.path.join(home, f"strata-{model}.json")
+    if not os.path.isfile(cfg):
+        die(f"no config {cfg} (STRATA_MODEL={model}); ls {home}/strata-*.json")
+else:
+    cfgs = sorted(p for p in glob.glob(os.path.join(home, "strata-*.json"))
+                  if not p.endswith(".shared-settings.json") and not p.endswith(".bak"))
+    if len(cfgs) != 1:
+        die(f"{len(cfgs)} strata-*.json configs in {home}; set STRATA_MODEL=<tag>")
+    cfg = cfgs[0]
+
+try:
+    config = json.load(open(cfg))
+except (OSError, ValueError) as e:
+    die(f"cannot read {cfg}: {e}")
+model_name = config.get("model_name")
+if not model_name:
+    die(f"{cfg} has no model_name (not a run config?)")
+print(os.path.basename(cfg))
+print(model_name)
+print(1 if (config.get("vision") or "--vision" in (config.get("args") or [])) else 0)
+PYEOF
+) || exit 1
+cfg_name=$(printf '%s\n' "$resolved" | sed -n 1p)
+MODEL_ID=$(printf '%s\n' "$resolved" | sed -n 2p)
+VISION=$(printf '%s\n' "$resolved" | sed -n 3p)
+# Pin the tag for every strata-ctl call below (up *and* restart): an
+# unset STRATA_MODEL resolved to "the single config", and a second config
+# appearing between calls would silently switch models.
+if [ -z "$STRATA_MODEL" ]; then
+    STRATA_MODEL=${cfg_name#strata-}
+    STRATA_MODEL=${STRATA_MODEL%.json}
+fi
+export STRATA_MODEL
+
+STRATA_KEY=$("$STRATA_CTL_DIR/strata-ctl" key "$PORT") || die "failed to read strata api key"
+
+# --- 1. Write the Strata provider into models.json ------------------------
+# No samplingParams: sampling truth lives on the server (shared-settings.json,
+# applied by strata-ctl up from the same env vars). If a per-client override
+# is ever wanted, write samplingParams here — the scout's carry-over sends it.
+python3 - "$MODELS_JSON" "$PI_PROVIDER_NAME" "$MODEL_ID" "$PORT" "$STRATA_KEY" "$VISION" <<'PYEOF' || die "failed to update models.json"
+import fcntl, json, os, stat, sys, tempfile
+from contextlib import suppress
+from pathlib import Path
+
+path = Path(sys.argv[1]).expanduser().resolve()
+provider_name, model_id, port, api_key, vision = sys.argv[2:7]
+
+path.parent.mkdir(parents=True, exist_ok=True)
+lock_fd = os.open(path.parent, os.O_RDONLY)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    config = json.loads(path.read_text()) if path.exists() else {}
+    providers = config.setdefault("providers", {})
+    match = next(
+        ((k, p) for k, p in providers.items()
+         if p.get("baseUrl", "").rstrip("/").endswith(f":{port}/v1")
+         or p.get("baseUrl", "").rstrip("/").endswith(f":{port}")),
+        None,
+    )
+    if match is not None:
+        key, provider = match
+        provider["apiKey"] = api_key
+        if key != provider_name:
+            print(f"note: adopting the existing provider '{key}' on :{port} for the model; "
+                  f"'pi --provider {provider_name}' resolves through the scout's live registration",
+                  file=sys.stderr)
+    else:
+        key = provider_name
+        clash = providers.get(provider_name)
+        if isinstance(clash, dict):
+            clash_port = str(clash.get("baseUrl", "")).rsplit(":", 1)[-1].split("/")[0]
+            if clash_port and clash_port != port:
+                key = f"{provider_name}:{port}"
+                print(f"warning: the declared entry '{provider_name}' points at port {clash_port}; "
+                      f"adding '{key}' instead (no clobbering the other port's entry)", file=sys.stderr)
+        provider = {
+            "baseUrl": f"http://127.0.0.1:{port}/v1",
+            "api": "openai-completions",
+            "apiKey": api_key,
+            "models": [],
+        }
+        providers[key] = provider
+    model = next((m for m in provider["models"] if m.get("id") == model_id), None)
+    if model is None:
+        model = {"id": model_id, "reasoning": True,
+                 "input": ["text", "image"] if vision == "1" else ["text"]}
+        provider["models"].append(model)
+    # Build the new file first and validate it; only then swap, so a
+    # failure can never leave the original without its replacement.
+    fd, tmp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as out:
+            json.dump(config, out, indent=2)
+            out.write("\n")
+        os.chmod(tmp, stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600)
+        json.loads(Path(tmp).read_text())
+        backup = path.with_suffix(path.suffix + ".bak")
+        if path.exists() and not backup.exists():
+            os.replace(path, backup)
+        os.replace(tmp, path)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp)
+finally:
+    os.close(lock_fd)
+print(f"provider {key} -> {path}: {model_id} (key set, no samplingParams)")
+PYEOF
+
+# --- 2. Make sure the server is ready on $PORT -----------------------------
+"$STRATA_CTL_DIR/strata-ctl" up "$PORT" || die "server did not come up"
+
+# up no-ops on a ready server; if that one serves another model, bring it
+# over to $MODEL_ID. While the engine is still loading /v1/models is empty —
+# nothing to compare against, so the config stands.
+live_model() {
+    curl -sf -m 5 -H "Authorization: Bearer $STRATA_KEY" \
+        "http://127.0.0.1:$PORT/v1/models" 2>/dev/null \
+        | python3 -c '
+import json, sys
+data = json.load(sys.stdin).get("data") or []
+print(data[0]["id"] if data and isinstance(data[0], dict) and isinstance(data[0].get("id"), str) else "")' 2>/dev/null
+}
+live=$(live_model)
+if [ -n "$live" ] && [ "$live" != "$MODEL_ID" ]; then
+    echo "strata-up: :$PORT serves '$live'; restarting with $MODEL_ID"
+    "$STRATA_CTL_DIR/strata-ctl" restart "$PORT" || die "server restart failed"
+    # Re-check: a restart that ignored the config would otherwise sail
+    # through and pi would start on a model the server is not actually
+    # serving (an empty answer = still loading, allowed).
+    live=$(live_model)
+    [ -z "$live" ] || [ "$live" = "$MODEL_ID" ] \
+        || die "server still serves '$live' after restart, expected $MODEL_ID (log: $HOME/Library/Logs/strata/serve-$PORT.log)"
+fi
+
+# --- 3. Exec pi wired to it -------------------------------------------------
+command -v pi >/dev/null 2>&1 || die "pi not found in PATH"
+exec pi --provider "$PI_PROVIDER_NAME" --model "$MODEL_ID" --thinking "$THINKING" "$@"

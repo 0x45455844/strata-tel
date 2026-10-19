@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""strata-tel: live telemetry for a Strata server (Apple Silicon, Metal).
+
+Polls /metrics and renders a compact dashboard:
+  - the live state line: prompt-read progress, decode rate, queue
+  - engine facts: model, effective context, images
+  - hardware (Apple): Metal working-set budget vs GPU memory in use,
+    system RAM, disk read MB/s (the streaming tell: ~0 when the pack is
+    resident, sustained hundreds of MB/s when a big pack streams from the
+    SSD). No GPU temp/power — those need root on macOS.
+  - the last request's prompt/decode rates and draft acceptance
+  - the conversation cache (reused prefix)
+  - one minute of history as ASCII sparklines (tok/s, disk MB/s)
+
+Usage:
+  strata-tel                live dashboard, refresh every 1.0s (Ctrl+C quits)
+  strata-tel --once         single snapshot, then exit
+  strata-tel --interval 5   slower refresh
+  strata-tel --port 8080    or set STRATA_PORT
+  strata-tel --prometheus   print the /metrics/prometheus text once and exit
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+DEFAULT_PORT = int(os.environ.get("STRATA_PORT", "8080"))
+STOP = {"stop": False}
+API_KEY = ""
+
+# The in-flight prompt read's rate is measured locally: /metrics only exposes
+# the cumulative (prompt_read, prompt_total) pair, so between two polls the
+# delta over the elapsed time is the rate. Exponentially smoothed, like a
+# tachometer needle.
+READ_RATE = {"t": None, "read": None, "smoothed": None}
+SPARK_WIDTH = 30
+SPARK_CHARS = " ▁▂▃▄▅▆▇█"
+
+
+def resolve_api_key(port: int) -> str:
+    """The server API key: $STRATA_API_KEY if set, else the per-port key
+    file, the same convention as `strata-ctl key`."""
+    key = os.environ.get("STRATA_API_KEY", "")
+    if key:
+        return key
+    key_file = Path.home() / "Library/Application Support/Strata/api-keys" / str(port)
+    try:
+        key = key_file.read_text().strip()
+    except OSError:
+        return ""
+    return key
+
+
+def _stop(signum, frame):
+    STOP["stop"] = True
+
+
+def get(url: str, timeout: float = 3.0) -> bytes:
+    headers = {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
+
+
+def num(value, fmt: str = "{}") -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return fmt.format(value)
+    return "?"
+
+
+def gb(nbytes) -> str:
+    """Bytes as GiB, splash-tel style."""
+    if isinstance(nbytes, (int, float)) and not isinstance(nbytes, bool):
+        return f"{nbytes / 2**30:6.2f} G"
+    return "    ?  "
+
+
+def kilo(value) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return f"{value / 1000:.1f}K" if value >= 1000 else str(int(value))
+    return "?"
+
+
+def line(label: str, left: str, right: str = "") -> str:
+    pad = " " * max(0, 10 - len(label))
+    return f"{label}{pad}{left:<46}{right}"
+
+
+def spark(values) -> str:
+    """One minute of 1-second samples as ASCII blocks, newest on the right."""
+    vals = [v for v in (values or []) if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    if not vals:
+        return ""
+    scale = max(max(vals), 1.0)
+    tail = vals[-SPARK_WIDTH:]
+    return "".join(SPARK_CHARS[min(8, int(v / scale * 8 + 0.5))] for v in tail)
+
+
+def read_rate(live: dict) -> float | None:
+    """The in-flight prompt read's tok/s, smoothed over the poll interval."""
+    read = live.get("prompt_read")
+    now = time.monotonic()
+    if not isinstance(read, (int, float)):
+        READ_RATE.update(t=None, read=None, smoothed=None)
+        return None
+    state = READ_RATE
+    if state["t"] is not None and state["read"] is not None and read >= state["read"]:
+        dt = max(now - state["t"], 1e-9)
+        inst = (read - state["read"]) / dt
+        if state["smoothed"] is None:
+            state["smoothed"] = inst
+        else:
+            state["smoothed"] = 0.7 * state["smoothed"] + 0.3 * inst
+    state.update(t=now, read=read)
+    return state["smoothed"]
+
+
+def recent_request(requests) -> str:
+    if not requests or not isinstance(requests[0], dict):
+        return ""
+    last = requests[0]
+    parts = []
+    prompt_total = last.get("prompt_total")
+    reused = last.get("reused") or 0
+    if isinstance(prompt_total, (int, float)):
+        parts.append(f"{kilo(prompt_total)} in" + (f" ({kilo(reused)} cached)" if reused else ""))
+    out = last.get("output_tokens")
+    if isinstance(out, (int, float)):
+        parts.append(f"{kilo(out)} out")
+    prompt_tps = ""
+    if isinstance(last.get("prompt_tokens"), (int, float)) and isinstance(last.get("prompt_ms"), (int, float)) and last["prompt_ms"] > 0:
+        prompt_tps = f"{last['prompt_tokens'] / (last['prompt_ms'] / 1000):.0f} in tok/s"
+    if isinstance(last.get("decode_tok_s"), (int, float)):
+        prompt_tps = (prompt_tps + "/" if prompt_tps else "") + f"{last['decode_tok_s']} out tok/s"
+    if prompt_tps:
+        parts.append(prompt_tps)
+    if isinstance(last.get("drafts_offered"), (int, float)) and last["drafts_offered"]:
+        parts.append(f"drafts {last.get('drafts_accepted')}/{last['drafts_offered']}")
+    if isinstance(last.get("duration_s"), (int, float)):
+        parts.append(f"{last['duration_s']} s")
+    return "  ".join(parts)
+
+
+def render(m: dict) -> str:
+    engine = m.get("engine", {})
+    live = m.get("live", {})
+    hw = m.get("hardware", {})
+    cache = m.get("conversation_cache", {})
+    hist = m.get("history", {})
+    model = engine.get("model", "?")
+
+    # --- the state line ------------------------------------------------------
+    state = live.get("state", "unknown")
+    if live.get("queued", 0):
+        state = f"{state}  (queued {live['queued']})"
+    if state == "reading":
+        rate = read_rate(live)
+        rate_str = f"{rate:,.0f} tok/s" if rate else f"mean {num(live.get('prefill_tok_s_mean'), '{:,.0f}')} tok/s"
+        body = f"reading {kilo(live.get('prompt_read'))}/{kilo(live.get('prompt_total'))} tok @ {rate_str}"
+    elif state == "generating":
+        body = (f"generating @ {num(live.get('tok_s'), '{:.1f}')} tok/s"
+                + (f" (mean {live['tok_s_mean']})" if isinstance(live.get("tok_s_mean"), (int, float)) else "")
+                + (f"  {kilo(live.get('generated'))} out, {num(live.get('elapsed_s'), '{:.0f}')} s" if live.get("generated") is not None else ""))
+    elif state in ("idle", "unloaded"):
+        body = state
+    else:
+        body = str(state)
+
+    out = [f"== strata · {body} · {model}", ""]
+
+    # --- engine ---------------------------------------------------------------
+    out.append(line("engine",
+                    f"context {num(engine.get('max_context'), '{:,}')} tok  images {'on' if engine.get('images') else 'off'}",
+                    f"prefill mean {num(live.get('prefill_tok_s_mean'), '{:,.0f}')} tok/s"))
+
+    # --- hardware (Apple): the streaming tell is disk read --------------------
+    budget = hw.get("gpu_mem_total")
+    gpu = f"{gb(hw.get('gpu_mem_used'))} / {gb(budget)} Metal working set"
+    if isinstance(hw.get("gpu_util"), (int, float)):
+        gpu += f"  util {hw['gpu_util']:.0f}%"
+    out.append(line("gpu", gpu))
+    ram_free = None
+    if isinstance(hw.get("ram_used"), (int, float)) and isinstance(hw.get("ram_total"), (int, float)):
+        ram_free = hw["ram_total"] - hw["ram_used"]
+    out.append(line("ram", f"{gb(hw.get('ram_used'))} used / {gb(hw.get('ram_total'))} total",
+                    f"free {gb(ram_free)}"))
+    disk = f"read {num(hw.get('disk_read_mb'), '{:.1f}')} MB/s"
+    if isinstance(hw.get("disk_write_mb"), (int, float)):
+        disk += f"  write {hw['disk_write_mb']:.1f} MB/s"
+    out.append(line("disk", disk, "~0 resident · sustained high = streaming from the SSD"))
+
+    # --- the last request -----------------------------------------------------
+    recent = recent_request(m.get("requests") or [])
+    out.append(line("recent", recent or "(none yet)"))
+
+    # --- conversation cache (the reused prefix) --------------------------------
+    if cache.get("enabled"):
+        cache_line = (f"on  {num(cache.get('budget_mib'), '{:,}')} MiB  {num(cache.get('slots'))} slots"
+                      f"  lifetime {kilo(cache.get('reused_tokens'))}/{kilo(cache.get('prompt_tokens'))} reused")
+        if cache.get("last_prompt"):
+            cache_line += f"  last {kilo(cache.get('last_reused'))}/{kilo(cache['last_prompt'])}"
+    else:
+        cache_line = "off (the run config sets no --conversation-cache-mib)"
+    out.append(line("cache", cache_line))
+
+    # --- one minute of history --------------------------------------------------
+    for name, key, unit in (("tok_s 1m", "tok_s", "tok/s"), ("disk 1m", "disk_read_mb", "MB/s")):
+        series = hist.get(key) or []
+        current = series[-1] if series and isinstance(series[-1], (int, float)) else None
+        out.append(line(name, spark(series) or "",
+                        f"{num(current, '{:.1f}')} {unit} now"))
+    return "\n".join(out)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Strata telemetry dashboard.")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT,
+                        help="server port (default: $STRATA_PORT or 8080)")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--once", action="store_true", help="print one snapshot and exit")
+    parser.add_argument("--interval", type=float, default=1.0,
+                        help="refresh seconds for the live view (default: 1.0)")
+    parser.add_argument("--prometheus", action="store_true",
+                        help="print the /metrics/prometheus text once and exit")
+    args = parser.parse_args()
+
+    global API_KEY
+    API_KEY = resolve_api_key(args.port)
+    base = f"http://{args.host}:{args.port}"
+    if args.prometheus:
+        try:
+            sys.stdout.write(get(f"{base}/metrics/prometheus").decode())
+            return 0
+        except Exception as error:
+            print(f"strata-tel: {error}", file=sys.stderr)
+            return 1
+
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGTERM, _stop)
+    failures = 0
+    while True:
+        try:
+            metrics = json.loads(get(f"{base}/metrics"))
+            failures = 0
+            frame = time.strftime("%H:%M:%S")
+            body = render(metrics)
+            if args.once:
+                print(body)
+                return 0
+            # Redraw in place, like watch(1).
+            sys.stdout.write(f"\x1b[H\x1b[J{frame}  {args.host}:{args.port}\n{body}\n")
+            sys.stdout.flush()
+        except Exception as error:
+            failures += 1
+            if args.once or failures > 120:
+                hint = ""
+                if isinstance(error, urllib.error.HTTPError) and error.code == 401:
+                    hint = (" (server rejected the API key; check $STRATA_API_KEY"
+                            " or ~/Library/Application Support/Strata/api-keys/)")
+                print(f"strata-tel: cannot reach {base}: {error}{hint}", file=sys.stderr)
+                return 1
+        if args.once:
+            break
+        for _ in range(int(args.interval * 10)):
+            if STOP["stop"]:
+                print()
+                return 0
+            time.sleep(0.1)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
