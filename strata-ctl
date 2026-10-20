@@ -39,14 +39,61 @@
 #   MAX_TOKENS     e.g. 32768
 #   REASONING_EFFORT none|low|medium|high
 #
+# Engine args (run-config truth): up rewrites strata-<tag>.json's args BEFORE
+# start, only the ones set and different (idempotent; the first write keeps a
+# strata-<tag>.json.pre-ctl.bak next to the config — Strata's own save() owns
+# the plain .bak name and overwrites it on every save, so it is not ours to
+# rely on). The rewrite holds an flock on <config>.strata-ctl.lock and swaps a
+# uniquely named temp file in, and it re-reads the config before the swap: if
+# something else wrote it in the meantime (Strata's save endpoint takes no lock
+# of ours) up applies the change on that version instead of overwriting it.
+# The engine reads these off its command line only — there is no env
+# override inside it — so the config is the one place they can be applied:
+#   CTX              the context the engine serves: 65536 | 128k | 256k | 1m.
+#                    Written to --max-context. Unset = leave the config alone.
+#                    Past the model's trained length the stock rope angles are
+#                    out of spec, so CTX also adds rope scaling (ROPE_SCALING).
+#   TRAINED_CTX      the model's trained context, default 262144 (Qwen3-Next
+#                    family). Only needed for a pack trained longer/shorter:
+#                    past that length it is written as --yarn-orig-ctx too, so
+#                    the engine measures the factor against the same number.
+#   ROPE_SCALING     none|linear|yarn. Default: yarn when CTX > TRAINED_CTX,
+#                    removed when CTX fits inside it (an explicit none inside
+#                    is honoured; one outside is refused). Anything else is
+#                    refused here rather than written: the engine exits at
+#                    start on a type it does not know, and the server would
+#                    never come up again.
+#   ROPE_SCALE       F > 0, e.g. 1.0. Default: CTX / TRAINED_CTX rounded up to
+#                    0.01. A rope arg already in the config that is not a type
+#                    or not a positive number is refused on every up, because
+#                    the engine either dies on it or silently reads it as 0.
+#   CONV_CACHE_MIB   N — host RAM (MiB) parked conversations may occupy
+#                    (--conversation-cache-mib). 0 = off, the engine default;
+#                    the other CONV_CACHE_* knobs only apply while it is on.
+#                    Needs --prompt-cache > 0, which is the default (6).
+#   CONV_CACHE_SLOTS N   how many conversations may be parked (default 4)
+#   CONV_CACHE_MIN_FREE_MIB N
+#                    RAM floor under which nothing is parked (default 2560)
+#   CONV_CACHE_MIN_TOKENS N
+#                    park only conversations of at least N tokens, so a short
+#                    side request cannot evict the long one (default 0)
+#   CONV_CACHE_PARK_GAIN N
+#                    park only once the conversation grew N tokens past the
+#                    snapshot it would replace (default 0 = every turn)
+#
+# A running engine keeps the args it started with: up applies a change to the
+# config and says a restart is needed, it never restarts a live server on its
+# own. strata-up does restart, because pi is about to size itself to the new
+# number — but only for a CTX the caller actually passed, and only while the
+# server reports itself idle (a /status it cannot read counts as busy: pi gets
+# sized to what is live and the config waits for a restart someone chooses).
+#
 # Any other exported STRATA_* / STRATA_METAL_* var (arena size, prompt chunk,
 # spec window, HC_Q8, ...) is inherited by the spawned server as is.
 #
-# Context: unlike splash's --max-context flag, the context limit lives in the
-# run config (strata-<tag>.json's --max-context arg, written by Strata's
-# setup.sh). status compares the config against the live engine and reports a
-# mismatch; a change means editing the config (or re-running Strata's
-# ./setup.sh --setup) plus a restart.
+# Context: unlike splash's --max-context flag, the limit lives in the run
+# config (written by Strata's setup.sh). status compares config against live
+# engine and reports a mismatch; CTX=<n> is how you change it from here.
 #
 # State lives in $HOME/Library/Logs/strata/ next to the server log:
 #   serve-<port>.log  server output (up writes it)
@@ -73,7 +120,9 @@ MAX_TOKENS="${MAX_TOKENS:-}"
 REASONING_EFFORT="${REASONING_EFFORT:-}"
 
 usage() {
-    sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'
+    # The header block, whatever length it has grown to: everything from the
+    # shebang to the first non-comment line.
+    awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"
     exit 1
 }
 
@@ -190,10 +239,19 @@ apply_shared_settings() {
     TEMPERATURE="$TEMPERATURE" TOP_P="$TOP_P" TOP_K="$TOP_K" SEED="$SEED" \
     MAX_TOKENS="$MAX_TOKENS" REASONING_EFFORT="$REASONING_EFFORT" \
     python3 - "$file" <<'PYEOF' || { echo "strata-ctl: failed to update shared settings" >&2; return 1; }
-import json, os, sys
+import fcntl, json, os, stat, sys, tempfile
+from contextlib import suppress
 from pathlib import Path
 
 path = Path(sys.argv[1])
+path.parent.mkdir(parents=True, exist_ok=True)
+# The server persists POST /settings to this very file, so this is a
+# read-modify-write against a writer that does not ask: lock it, then swap a
+# complete file in, where a plain write_text could be caught half-written by a
+# reader. The lock fd is left open on purpose; flock releases at exit.
+lock_fd = os.open(str(path) + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
 wanted = {}
 for key, env, kind in (
     ("temperature", "TEMPERATURE", float),
@@ -229,14 +287,357 @@ if merged == current:
     raise SystemExit(0)
 
 path.parent.mkdir(parents=True, exist_ok=True)
-path.write_text(json.dumps(merged, indent=1), encoding="utf-8")  # the server's own format
+fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+try:
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(merged, indent=1))      # the server's own format
+    os.chmod(tmp, stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o600)
+    os.replace(tmp, path)
+finally:
+    with suppress(FileNotFoundError):
+        os.unlink(tmp)
 changed = " ".join(f"{k}={merged[k]}" for k in sorted(wanted))
 print(f"shared settings {path}: {changed}")
 PYEOF
 }
 
+# One engine flag out of the run config (empty when the config does not pass
+# it). Used for --max-context and the conversation-cache flags alike.
+config_flag() {
+    # The flag travels in the environment: python would read a "--max-context"
+    # argv as its own option and refuse to start. The LAST occurrence wins, in
+    # `--flag V` and `--flag=V` form alike: that is the one the engine's own
+    # argument loop ends up with, and a dangling flag reads as empty.
+    FLAG="$2" python3 -c 'import json, os, sys
+args = [str(a) for a in (json.load(open(sys.argv[1])).get("args") or [])]
+flag = os.environ["FLAG"]
+val = ""
+for i, a in enumerate(args):
+    if a == flag:
+        val = args[i + 1] if i + 1 < len(args) else ""
+    elif a.startswith(flag + "="):
+        val = a[len(flag) + 1:]
+print(val)' "$STRATA_HOME/$1" 2>/dev/null
+}
+
+# Write CTX / ROPE_* / CONV_CACHE_* into the run config's args, printing one
+# line per change and nothing when the environment asks for nothing new. up
+# calls this before start (and on the already-ready path, so the config is
+# never left behind by a run that only checked on a live server).
+apply_run_config() {
+    cfg_name=$(resolve_config) || return 1
+    CFG="$STRATA_HOME/$cfg_name" TRAINED_CTX="${TRAINED_CTX:-262144}" \
+    CTX="${CTX:-}" ROPE_SCALING="${ROPE_SCALING:-}" ROPE_SCALE="${ROPE_SCALE:-}" \
+    CONV_CACHE_MIB="${CONV_CACHE_MIB:-}" CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-}" \
+    CONV_CACHE_MIN_FREE_MIB="${CONV_CACHE_MIN_FREE_MIB:-}" \
+    CONV_CACHE_MIN_TOKENS="${CONV_CACHE_MIN_TOKENS:-}" \
+    CONV_CACHE_PARK_GAIN="${CONV_CACHE_PARK_GAIN:-}" python3 - <<'PYEOF'
+import fcntl, json, math, os, re, shutil, sys, tempfile
+from contextlib import suppress
+
+path = os.environ["CFG"]
+ROPE_TYPES = ("none", "linear", "yarn")
+
+
+def die(msg):
+    print(f"strata-ctl: {msg}", file=sys.stderr)
+    raise SystemExit(1)
+
+
+# One exclusive lock around the whole read-modify-write, held on a sidecar: the
+# config's own inode disappears under os.replace, so locking the file itself
+# would exclude nobody. It serialises concurrent strata-ctl runs; Strata's own
+# save() does not take it, which is what the re-read before the swap is for.
+# The fd is deliberately never closed — flock lets go when the process exits,
+# die() included — and the .lock name is not a config to either glob here or
+# to the server, which reads one exact name.
+try:
+    lock_fd = os.open(path + ".strata-ctl.lock", os.O_CREAT | os.O_RDWR, 0o600)
+except OSError as e:
+    die(f"cannot create the lock file beside {path}: {e} (is {os.path.dirname(path)} writable?)")
+fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+try:
+    disk = open(path, "rb").read()
+    cfg = json.loads(disk)
+except (OSError, ValueError) as e:
+    die(f"cannot read {path}: {e}")
+if not isinstance(cfg.get("args"), list):
+    die(f"{path} has no args list (not a run config?)")
+args = [str(a) for a in cfg["args"]]
+changes = []
+
+
+# The engine walks its argv in order, so a REPEATED flag is decided by its last
+# occurrence, while the server's own config reader takes the first: the two
+# then disagree about what the config says. Every read here takes the last (the
+# number the engine will run) and every write drops them all, so the config is
+# left with exactly one copy.
+def find(flag):
+    """Every value the flag holds, in order, `--flag V` and `--flag=V` alike."""
+    held = []
+    for i, a in enumerate(args):
+        if a == flag:
+            held.append(args[i + 1] if i + 1 < len(args) else None)
+        elif a.startswith(flag + "="):
+            held.append(a[len(flag) + 1:])
+    return held
+
+
+def peek(flag):
+    held = find(flag)
+    return held[-1] if held else None
+
+
+def strip(flag):
+    """Remove every occurrence of the flag, `--flag V` and `--flag=V` alike,
+    and return the values it held. A trailing `--flag` with no value goes too:
+    the engine would read the next argument as its number."""
+    held, kept, i = [], [], 0
+    while i < len(args):
+        a = args[i]
+        if a == flag:
+            held.append(args[i + 1] if i + 1 < len(args) else None)
+            i += 2
+            continue
+        if a.startswith(flag + "="):
+            held.append(a[len(flag) + 1:])
+            i += 1
+            continue
+        kept.append(a)
+        i += 1
+    args[:] = kept
+    return held
+
+
+def setarg(flag, val):
+    held = find(flag)
+    old = held[-1] if held else None
+    # len(held) != 1 matters: with the last copy already equal, a stale earlier
+    # one would otherwise survive and the server's own first-occurrence reader
+    # would keep disagreeing with the engine's last one.
+    if old != str(val) or len(held) != 1:
+        strip(flag)
+        args.extend([flag, str(val)])
+        changes.append(f"{flag}: {old if old is not None else 'off'} -> {val}"
+                       + (f" ({len(held)} copies folded)" if len(held) > 1 else ""))
+
+
+def unsetarg(flag):
+    held = strip(flag)
+    if held:
+        old = next((v for v in reversed(held) if v is not None), "?")
+        changes.append(f"{flag}: {old} -> off")
+
+
+def parse_len(raw, name):
+    """A token count: 65536 | 128k | 256k | 1m. Suffixed values round down to
+    whole KiB (250k -> 256000), which is what the engine's own blocks want."""
+    s = str(raw).strip().lower().replace("_", "").replace(",", "").replace(" ", "")
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(k|m|kib|mib)?", s)
+    if not m:
+        die(f"{name}={raw!r} is not a token count (try 65536, 128k, 256k, 1m)")
+    n = float(m.group(1)) * {"k": 1024, "kib": 1024, "m": 1048576, "mib": 1048576}.get(m.group(2) or "", 1)
+    n = int(n) // 1024 * 1024 if m.group(2) else int(n)
+    if n < 1024:
+        die(f"{name}={raw!r} is {n} tokens; the engine needs at least 1024")
+    return n
+
+
+def whole(raw, name):
+    try:
+        n = int(raw)
+    except ValueError:
+        die(f"{name}={raw!r} is not a whole number")
+    if n < 0:
+        die(f"{name}={raw!r} is negative")
+    return n
+
+
+def positive(raw, name):
+    try:
+        f = float(raw)
+    except (TypeError, ValueError):
+        die(f"{name}={raw!r} is not a number")
+    if not math.isfinite(f) or f <= 0:
+        die(f"{name}={raw!r} is not a finite number above 0 (1 = no extension)")
+    return f
+
+
+trained = parse_len(os.environ.get("TRAINED_CTX") or "262144", "TRAINED_CTX")
+
+
+rope_m = os.environ.get("ROPE_SCALING", "").strip()
+if rope_m and rope_m not in ROPE_TYPES:
+    die(f"ROPE_SCALING={rope_m!r} is not {'|'.join(ROPE_TYPES)}")
+rope_f = os.environ.get("ROPE_SCALE", "").strip()
+if rope_f:
+    rope_f = f"{positive(rope_f, 'ROPE_SCALE'):g}"
+
+ctx = os.environ.get("CTX", "").strip()
+if ctx:
+    n = parse_len(ctx, "CTX")
+    setarg("--max-context", n)
+    if n > trained:
+        method = rope_m or "yarn"
+        if method == "none":
+            die(f"CTX={n} is past the trained {trained}: rope scaling none is out of spec "
+                f"(ROPE_SCALING=yarn|linear)")
+        setarg("--rope-scaling", method)
+        setarg("--rope-scale", rope_f or f"{math.ceil(n / trained * 100) / 100:g}")
+        # The engine's own idea of the trained length (its default, or the
+        # model file's rope key) is what the factor is measured against, so a
+        # TRAINED_CTX that differs has to be written too — otherwise the factor
+        # says one thing and the engine's orig_ctx another. Reconciled both
+        # ways: a leftover one from an earlier pack would outlive it.
+        if trained != 262144:
+            setarg("--yarn-orig-ctx", trained)
+        else:
+            unsetarg("--yarn-orig-ctx")
+    else:
+        # Inside the trained window the stock angles are the right ones, so
+        # drop whatever a previous, longer CTX left behind.
+        if rope_m:
+            setarg("--rope-scaling", rope_m)
+        else:
+            unsetarg("--rope-scaling")
+        if rope_f:
+            setarg("--rope-scale", rope_f)
+        else:
+            unsetarg("--rope-scale")
+        unsetarg("--yarn-orig-ctx")
+else:
+    # No CTX, so the rope args are not rewritten — which leaves an invalid one
+    # in place to either stop the engine at start (it validates the type and
+    # exits 2) or be read as 0 (a scale that is not a number), the extended
+    # window silently running on the trained angles. Refuse and name the fix:
+    # CTX=<n> rewrites both.
+    held = peek("--rope-scaling")
+    if held is not None and held not in ROPE_TYPES:
+        die(f"the config's --rope-scaling {held!r} is not {'|'.join(ROPE_TYPES)}: the engine "
+            f"refuses to start with it (CTX=<n> strata-ctl up rewrites the rope args)")
+    if held is not None and held != "none":
+        scale = peek("--rope-scale")
+        try:
+            f = float(scale)
+            bad = not math.isfinite(f) or f <= 0
+        except (TypeError, ValueError):
+            bad = scale is not None       # absent is fine: the model file decides
+        if bad:
+            die(f"the config's --rope-scale {scale!r} is not a finite number above 0, so the "
+                f"engine applies no extension to a {held} window (CTX=<n> strata-ctl up "
+                f"rewrites the rope args)")
+
+SIBLINGS = (("--conversation-cache-slots", "CONV_CACHE_SLOTS"),
+            ("--conversation-cache-min-free-mib", "CONV_CACHE_MIN_FREE_MIB"),
+            ("--conversation-cache-min-tokens", "CONV_CACHE_MIN_TOKENS"),
+            ("--conversation-cache-park-gain", "CONV_CACHE_PARK_GAIN"))
+
+def parked():
+    """Whether the config asks for parking: --conversation-cache-mib above 0.
+    0 is the engine's own off, and the string "0" is truthy in python, so this
+    compares numbers — the same scale `status` compares on."""
+    try:
+        return float(peek("--conversation-cache-mib")) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+mib = os.environ.get("CONV_CACHE_MIB", "").strip()
+if mib:
+    n = whole(mib, "CONV_CACHE_MIB")
+    if n == 0:
+        unsetarg("--conversation-cache-mib")   # 0 is the engine's own default
+    else:
+        setarg("--conversation-cache-mib", n)
+
+if parked():
+    cache = peek("--prompt-cache")
+    try:
+        refused = float(cache) == 0
+    except (TypeError, ValueError):
+        refused = False
+    if refused:
+        die("parking needs --prompt-cache > 0 and the config sets it to 0 "
+            "(CONV_CACHE_MIB=0 to turn parking off, or raise --prompt-cache in the config)")
+    for flag, env in SIBLINGS:
+        sib = os.environ.get(env, "").strip()
+        if sib:
+            setarg(flag, whole(sib, env))
+else:
+    # Nothing parked: the sibling knobs only say how parking behaves, so a
+    # leftover one from an earlier run would claim the config parks.
+    for flag, _ in SIBLINGS:
+        unsetarg(flag)
+
+if changes:
+    # Someone rewrote the file since we read it (Strata's save endpoint takes no
+    # lock of ours). Applying our change to their version beats overwriting it,
+    # so bail with 75 and let the caller run the whole thing again.
+    try:
+        now = open(path, "rb").read()
+    except OSError as e:
+        die(f"cannot re-read {path}: {e}")
+    if now != disk:
+        raise SystemExit(75)
+
+    cfg["args"] = args
+    # Strata's own save() (serve/runconfig.py:164) owns "<name>.bak" and copies
+    # over it on every save, so a backup under that name is not ours to count
+    # on — this one is only ever written by us, and only for the first write.
+    bak = path + ".pre-ctl.bak"
+    if not os.path.exists(bak):
+        shutil.copy2(path, bak)
+    # A unique temp name: two writers sharing one path truncate each other's
+    # file and can rename a torn config into place.
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".",
+                               prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(cfg, f, indent=2)
+            f.write("\n")
+        try:        # a fresh file would otherwise come out at the umask default
+            os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp)      # already gone once the swap landed
+    for c in changes:
+        print(f"  config {os.path.basename(path)}: {c}")
+    # A warning before a restart, not a measurement. The K/V is fp16 on Metal
+    # (the int8/q4_0/k8v4 kernels are stubs there and --kv-grow needs CUDA
+    # VMM), allocated before the first token. Measured on this box from the
+    # engine's own vram_free_mib: 21322 MiB free at --max-context 65536 against
+    # 13435 at 262144, so ~41 MiB per 1024 tokens. strata-ctl status prints the
+    # live figure; trust that one.
+    if os.environ.get("CTX", "").strip():
+        try:
+            tok = int(peek("--max-context"))
+        except (TypeError, ValueError):
+            tok = 0
+        if tok:
+            print(f"  config: K/V at {tok} tokens is ~{tok / 1024 * 41.1 / 1024:.1f} GiB "
+                  f"(fp16, ~41 MiB per 1024 tokens measured), allocated at start")
+PYEOF
+}
+
 do_up() {
     cfg_name=$(resolve_config) || return 1
+    # Engine args first: the config is the only place the engine can read them,
+    # and a server that is already up keeps whatever it started with, so say a
+    # restart is needed rather than restarting a busy engine on our own.
+    # Exit 75 out of apply_run_config means the config changed under us (Strata's
+    # own save endpoint takes no lock of ours): running it again applies our
+    # change on top of theirs instead of overwriting it. Anything else is real.
+    rc=0
+    cfg_changes=$(apply_run_config) || rc=$?
+    if [ "$rc" = 75 ]; then
+        echo "strata-ctl: the run config changed under us; applying on that version"
+        cfg_changes=$(apply_run_config) || rc=$?
+    fi
+    [ "$rc" = 0 ] || return 1
     if ready; then
         # The server outlives the terminal, so the everyday `up` finds it
         # already running: the sampling env vars still get applied (idempotent)
@@ -251,6 +652,10 @@ do_up() {
                 ;;
         esac
         echo "server already ready on :$PORT"
+        if [ -n "$cfg_changes" ]; then
+            printf '%s\n' "$cfg_changes"
+            echo "  the engine applies run-config args on restart: strata-ctl restart $PORT"
+        fi
         return 0
     fi
     [ -d "$STRATA_HOME" ] || {
@@ -263,6 +668,7 @@ do_up() {
     }
     echo "starting strata ($cfg_name) on :$PORT ..."
     apply_shared_settings "$cfg_name" || return 1
+    [ -n "$cfg_changes" ] && printf '%s\n' "$cfg_changes"
     mkdir -p "$LOG_DIR"
     # The config is resolved from cwd by the server, so spawn from $STRATA_HOME;
     # exec keeps $! the server's own pid. Exported STRATA_* / STRATA_METAL_*
@@ -302,10 +708,28 @@ live_status() {
     curl -sf -m 5 -H "Authorization: Bearer $(api_key_for)" "$BASE_URL/status" 2>/dev/null
 }
 
+# The engine's live /metrics, fetched once per command and reused (status
+# reads several numbers out of it and the server is local but not free).
+metrics_json=""
+live_metrics() {
+    [ -n "$metrics_json" ] || metrics_json=$(curl -sf -m 5 -H "Authorization: Bearer $(api_key_for)" \
+        "$BASE_URL/metrics" 2>/dev/null)
+    printf '%s' "$metrics_json"
+}
+
+# One engine.* number out of /metrics ("" when the server is down, the key is
+# missing or the key is there but null — callers must handle empty; a printed
+# "None" would read as a real value and ask for a restart that changes nothing).
+live_metric() {
+    live_metrics | python3 -c '
+import json, sys
+v = json.load(sys.stdin).get("engine", {}).get(sys.argv[1])
+print("" if v is None else v)' "$1" 2>/dev/null
+}
+
 # The engine's effective context from /metrics (no vision needed for this).
 live_max_context() {
-    curl -sf -m 5 -H "Authorization: Bearer $(api_key_for)" "$BASE_URL/metrics" 2>/dev/null \
-        | python3 -c 'import json,sys; print(json.load(sys.stdin).get("engine",{}).get("max_context",""))' 2>/dev/null
+    live_metric max_context
 }
 
 do_status() {
@@ -373,20 +797,46 @@ print(", ".join(key + "=" + str(settings[key]) for key in sorted(settings)))' "$
             echo "sample (none set)"
         fi
         # Context check: the limit lives in the run config, not a flag.
-        want=$(python3 -c '
-import json, sys
-args = json.load(open(sys.argv[1])).get("args", [])
-for i, a in enumerate(args):
-    if a == "--max-context" and i + 1 < len(args):
-        print(args[i + 1])
-        break
-' "$STRATA_HOME/$cfg" 2>/dev/null)
+        want=$(config_flag "$cfg" --max-context 2>/dev/null)
+        live_ctx=$(live_max_context)
+        # 0 is what the engine reports before it says READY: not a context, and
+        # comparing it would claim a restart is needed when nothing changed.
+        [ "$live_ctx" = 0 ] && live_ctx=""
         if [ -n "$want" ]; then
-            live_ctx=$(live_max_context)
             if [ -n "$live_ctx" ] && [ "$live_ctx" != "$want" ]; then
-                echo "ctx    config says $want, engine runs $live_ctx — restart after the change takes effect"
+                echo "ctx    $want configured, engine runs $live_ctx — restart to apply (CTX=<n> strata-ctl up)"
+            else
+                echo "ctx    ${live_ctx:-$want} tokens"
             fi
         fi
+        # Rope scaling: past the trained window the angles are extended, and a
+        # scale left behind by an older, longer context silently changes every
+        # angle of a shorter one. Only worth a line when it is on.
+        rope=$(config_flag "$cfg" --rope-scaling 2>/dev/null)
+        rope_scale=$(config_flag "$cfg" --rope-scale 2>/dev/null)
+        if [ -n "$rope" ] && [ "$rope" != "none" ]; then
+            echo "rope   $rope${rope_scale:+ x$rope_scale} (CTX past the trained length: buys length, not accuracy)"
+        fi
+        # Parked conversations (host RAM): what the run config asks the engine
+        # to keep so an alternating session does not re-read its whole prompt.
+        # 0 is both "off in the config" and "off in the engine", so the two
+        # sides compare on the same scale.
+        park=$(config_flag "$cfg" --conversation-cache-mib 2>/dev/null)
+        park=${park:-0}
+        live_park=$(live_metric conversation_cache_mib)
+        if [ -n "$live_park" ] && [ "$live_park" != "$park" ]; then
+            echo "park   $park MiB configured, engine runs $live_park — restart to apply (CTX/CONV_CACHE_* strata-ctl up)"
+        elif [ "$park" != "0" ]; then
+            slots=$(config_flag "$cfg" --conversation-cache-slots 2>/dev/null)
+            echo "park   ${park} MiB, ${slots:-4} slots (engine default 2560 MiB free floor)"
+        else
+            echo "park   off (CONV_CACHE_MIB=8192 parks conversations in host RAM)"
+        fi
+        # What the engine itself says is left, which is the figure a context
+        # change has to fit into: the K/V is allocated before the first token
+        # (~41 MiB per 1024 tokens of fp16 here).
+        vram=$(live_metric vram_free_mib)
+        [ -n "$vram" ] && echo "vram   $vram MiB free with everything loaded"
     fi
     return 0
 }

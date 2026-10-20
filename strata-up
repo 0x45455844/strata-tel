@@ -20,14 +20,28 @@
 #   THINKING         pi thinking level: off|minimal|low|medium|high|xhigh|max,
 #                    default medium
 #   PI_PROVIDER_NAME provider entry in models.json, default Strata
+#   CTX              the context to serve: 65536 | 128k | 256k | 1m. Applied to
+#                    the run config by strata-ctl up (with rope scaling past the
+#                    trained length) and written to models.json as the model's
+#                    contextWindow, so pi compacts where the engine actually
+#                    overflows. Unset: whatever the config already says.
+#                    An exported CTX is a standing order, so the restart it
+#                    needs is only ever done for a CTX the caller passed, and
+#                    never while the server is busy (see step 2 below).
+#   CONV_CACHE_MIB / CONV_CACHE_SLOTS / CONV_CACHE_MIN_FREE_MIB /
+#   CONV_CACHE_MIN_TOKENS / CONV_CACHE_PARK_GAIN
+#                    parked-conversation cache in host RAM — see strata-ctl help
 #
 # API key: the server always runs with its per-port key (strata-ctl key,
 # stored under ~/Library/Application Support/Strata/api-keys/); strata-up
 # writes that key into models.json so pi/scout authenticate against it.
 #
 # The model id in models.json is the run config's model_name — the id the
-# server reports in /v1/models. If a live server serves a different model,
-# strata-up restarts it (the same check splash-up does).
+# server reports in /v1/models. A live server serving another model is a hard
+# mismatch, so strata-up restarts it (the same check splash-up does). A live
+# server on another context is restarted too, but only when CTX was passed and
+# the server is idle; otherwise pi is sized to what is live and the config
+# waits for a restart someone chooses.
 #
 # Extra arguments are passed to pi:  strata-up --continue
 #
@@ -43,6 +57,11 @@ STRATA_HOME="${STRATA_HOME:-$HOME/.tools/strata}"
 STRATA_MODEL="${STRATA_MODEL:-}"
 THINKING="${THINKING:-medium}"
 PI_PROVIDER_NAME="${PI_PROVIDER_NAME:-Strata}"
+CTX="${CTX:-}"
+# Whitespace is as good as unset: strata-ctl strips it before deciding, and a
+# " " here would otherwise take the restart branch for a context nobody asked
+# for and then fail the check that the engine matches it.
+CTX=$(printf '%s' "$CTX" | tr -d '[:space:]')
 
 STRATA_CTL_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 MODELS_JSON="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/models.json"
@@ -85,6 +104,28 @@ PYEOF
 cfg_name=$(printf '%s\n' "$resolved" | sed -n 1p)
 MODEL_ID=$(printf '%s\n' "$resolved" | sed -n 2p)
 VISION=$(printf '%s\n' "$resolved" | sed -n 3p)
+# The context pi is told is the config's, read after strata-ctl up has applied
+# CTX to it, or the live engine's when the two disagree and no restart is due
+# (step 2). Same last-occurrence rule as strata-ctl's config_flag.
+
+# Read one engine flag out of the resolved run config ("" when absent).
+read_cfg_flag() {
+    STRATA_HOME="$STRATA_HOME" STRATA_MODEL="$STRATA_MODEL" FLAG="$1" python3 -c '
+import json, os
+home, model, flag = os.environ["STRATA_HOME"], os.environ["STRATA_MODEL"], os.environ["FLAG"]
+try:
+    args = [str(a) for a in json.load(open(os.path.join(home, f"strata-{model}.json")))["args"]]
+except (OSError, ValueError, KeyError):
+    raise SystemExit(0)
+val = ""
+for i, a in enumerate(args):
+    if a == flag:
+        val = args[i + 1] if i + 1 < len(args) else ""
+    elif a.startswith(flag + "="):
+        val = a[len(flag) + 1:]
+print(val)' 2>/dev/null
+}
+
 # Pin the tag for every strata-ctl call below (up *and* restart): an
 # unset STRATA_MODEL resolved to "the single config", and a second config
 # appearing between calls would silently switch models.
@@ -96,17 +137,126 @@ export STRATA_MODEL
 
 STRATA_KEY=$("$STRATA_CTL_DIR/strata-ctl" key "$PORT") || die "failed to read strata api key"
 
-# --- 1. Write the Strata provider into models.json ------------------------
+# --- 1. Make the server ready on $PORT ------------------------------------
+# Before models.json, because strata-ctl up is what validates CTX and writes
+# it into the run config: pi must not be handed a contextWindow the config
+# refused (rope scaling none past the trained window, parking with no prompt
+# cache), and those refusals only surface here.
+"$STRATA_CTL_DIR/strata-ctl" up "$PORT" \
+    || die "strata-ctl up failed (its own line above says why); models.json was left alone"
+# CTX has landed in the config by now (up refuses a value it cannot apply), so
+# this is the number the engine will serve on the next start.
+CTX_CFG=$(read_cfg_flag --max-context)
+
+# --- 2. What the live engine serves, and whether it has to change ----------
+# Decided BEFORE models.json is written: pi has to be sized to the server it is
+# about to get, and a restart that fails afterwards would leave the port dead
+# with a models.json advertising the context that killed it.
+
+# The id the server reports in /v1/models ("" while it is still loading).
+live_model() {
+    curl -sf -m 5 -H "Authorization: Bearer $STRATA_KEY" \
+        "http://127.0.0.1:$PORT/v1/models" 2>/dev/null \
+        | python3 -c '
+import json, sys
+data = json.load(sys.stdin).get("data") or []
+print(data[0]["id"] if data and isinstance(data[0], dict) and isinstance(data[0].get("id"), str) else "")' 2>/dev/null
+}
+# The context the engine actually serves, from /metrics (the same number
+# strata-ctl status compares). A null or a 0 is "not reported yet", not a
+# context: printing it would ask for a restart that changes nothing.
+live_ctx() {
+    curl -sf -m 5 -H "Authorization: Bearer $STRATA_KEY" \
+        "http://127.0.0.1:$PORT/metrics" 2>/dev/null \
+        | python3 -c '
+import json, sys
+v = json.load(sys.stdin).get("engine", {}).get("max_context")
+print("" if not isinstance(v, int) or v <= 0 else v)' 2>/dev/null
+}
+# "busy queued" from /status, "" when the server says nothing. Someone else's
+# session can be mid-turn on this port: it is shared by design.
+live_state() {
+    curl -sf -m 5 -H "Authorization: Bearer $STRATA_KEY" \
+        "http://127.0.0.1:$PORT/status" 2>/dev/null \
+        | python3 -c '
+import json, sys
+s = json.load(sys.stdin)
+print(1 if s.get("busy") else 0, s.get("queued") or 0)' 2>/dev/null
+}
+
+LIVE_MODEL=$(live_model)
+LIVE_CTX=$(live_ctx)
+
+# Another model is a hard mismatch: pi would ask for an id the server does not
+# have. Restart for it — that restart applies the config's context too, which
+# is why the context check below runs after it — and say so first when someone
+# is mid-turn, because it costs them that turn.
+if [ -n "$LIVE_MODEL" ] && [ "$LIVE_MODEL" != "$MODEL_ID" ]; then
+    state=$(live_state)
+    [ "${state%% *}" = 1 ] && echo "strata-up: note: :$PORT is busy (${state##* } queued): the restart costs the turn in flight"
+    echo "strata-up: :$PORT serves '$LIVE_MODEL'; restarting with $MODEL_ID"
+    "$STRATA_CTL_DIR/strata-ctl" restart "$PORT" || die "server restart failed"
+    # Re-check: a restart that ignored the config would otherwise sail through
+    # and pi would start on a model the server is not actually serving (an
+    # empty answer = still loading, allowed).
+    LIVE_MODEL=$(live_model)
+    [ -z "$LIVE_MODEL" ] || [ "$LIVE_MODEL" = "$MODEL_ID" ] \
+        || die "server still serves '$LIVE_MODEL' after restart, expected $MODEL_ID (log: $HOME/Library/Logs/strata/serve-$PORT.log)"
+    LIVE_CTX=$(live_ctx)
+fi
+
+# The context pi is told: the config's, unless the engine is live on another
+# one. Then a restart is due only for a CTX the caller actually passed — an
+# exported CTX is a standing order, and a config that drifted on its own
+# (Strata's setup resets --max-context) must not restart a shared engine by
+# itself — and never while the server is busy or /status cannot be read. Either
+# way pi gets the number that is really serving, so it can neither overflow the
+# engine nor sit on half of a window it was never given.
+CTX_PI="$CTX_CFG"
+# With nothing in the config to go on, the live engine still beats leaving pi on
+# its 128000 default.
+[ -z "$CTX_PI" ] && [ -n "$LIVE_CTX" ] && CTX_PI="$LIVE_CTX"
+if [ -n "$LIVE_CTX" ] && [ -n "$CTX_CFG" ] && [ "$LIVE_CTX" != "$CTX_CFG" ]; then
+    if [ -z "$CTX" ]; then
+        echo "strata-up: note: :$PORT runs ctx $LIVE_CTX, the config says $CTX_CFG"
+        echo "  pi is sized to $LIVE_CTX; CTX=<n> strata-up, or strata-ctl restart $PORT, changes it"
+        CTX_PI="$LIVE_CTX"
+    else
+        state=$(live_state)
+        if [ -z "$state" ]; then
+            # Silence is not a report of idle. /status can be unreachable while
+            # /health and /metrics answer (mid-restart, wrong key, a server that
+            # changed shape) and someone's turn is exactly what a wrong guess
+            # costs — so defer and let pi run on what is live.
+            echo "strata-up: :$PORT runs ctx $LIVE_CTX, the config asks $CTX_CFG; /status said nothing, so no restart"
+            echo "  pi is sized to $LIVE_CTX; strata-ctl restart $PORT applies $CTX_CFG when you are sure it is idle"
+            CTX_PI="$LIVE_CTX"
+        elif [ "${state%% *}" = 1 ]; then
+            echo "strata-up: :$PORT runs ctx $LIVE_CTX, the config asks $CTX_CFG; not restarting a busy server (${state##* } queued)"
+            echo "  pi is sized to $LIVE_CTX for this session; apply it when the server is idle: strata-ctl restart $PORT"
+            CTX_PI="$LIVE_CTX"
+        else
+            echo "strata-up: :$PORT runs ctx $LIVE_CTX; restarting with ctx $CTX_CFG"
+            "$STRATA_CTL_DIR/strata-ctl" restart "$PORT" || die "server restart failed"
+            LIVE_CTX=$(live_ctx)
+            [ -z "$LIVE_CTX" ] || [ "$LIVE_CTX" = "$CTX_CFG" ] \
+                || die "server still runs ctx $LIVE_CTX after restart, expected $CTX_CFG (log: $HOME/Library/Logs/strata/serve-$PORT.log)"
+            CTX_PI="$CTX_CFG"
+        fi
+    fi
+fi
+
+# --- 3. Write the Strata provider into models.json -------------------------
 # No samplingParams: sampling truth lives on the server (shared-settings.json,
 # applied by strata-ctl up from the same env vars). If a per-client override
 # is ever wanted, write samplingParams here — the scout's carry-over sends it.
-python3 - "$MODELS_JSON" "$PI_PROVIDER_NAME" "$MODEL_ID" "$PORT" "$STRATA_KEY" "$VISION" <<'PYEOF' || die "failed to update models.json"
+python3 - "$MODELS_JSON" "$PI_PROVIDER_NAME" "$MODEL_ID" "$PORT" "$STRATA_KEY" "$VISION" "$CTX_PI" <<'PYEOF' || die "failed to update models.json"
 import fcntl, json, os, stat, sys, tempfile
 from contextlib import suppress
 from pathlib import Path
 
 path = Path(sys.argv[1]).expanduser().resolve()
-provider_name, model_id, port, api_key, vision = sys.argv[2:7]
+provider_name, model_id, port, api_key, vision, ctx = sys.argv[2:8]
 
 path.parent.mkdir(parents=True, exist_ok=True)
 lock_fd = os.open(path.parent, os.O_RDONLY)
@@ -148,6 +298,14 @@ try:
         model = {"id": model_id, "reasoning": True,
                  "input": ["text", "image"] if vision == "1" else ["text"]}
         provider["models"].append(model)
+    # pi's own default contextWindow is 128000, and compaction is driven by it:
+    # left unset on a 256k engine pi compacts at 128k, left too high on a 64k
+    # one pi sends a prompt the server refuses. The number passed in is the one
+    # the engine will actually serve: the config's when a restart applied it (or
+    # the server is not up to disagree), the live one when it is busy and the
+    # restart waits.
+    if ctx.isdigit():
+        model["contextWindow"] = int(ctx)
     # Build the new file first and validate it; only then swap, so a
     # failure can never leave the original without its replacement.
     fd, tmp = tempfile.mkstemp(dir=path.parent)
@@ -166,35 +324,10 @@ try:
             os.unlink(tmp)
 finally:
     os.close(lock_fd)
-print(f"provider {key} -> {path}: {model_id} (key set, no samplingParams)")
+print(f"provider {key} -> {path}: {model_id} (key set, no samplingParams"
+      + (f", contextWindow {ctx})" if ctx.isdigit() else ")"))
 PYEOF
 
-# --- 2. Make sure the server is ready on $PORT -----------------------------
-"$STRATA_CTL_DIR/strata-ctl" up "$PORT" || die "server did not come up"
-
-# up no-ops on a ready server; if that one serves another model, bring it
-# over to $MODEL_ID. While the engine is still loading /v1/models is empty —
-# nothing to compare against, so the config stands.
-live_model() {
-    curl -sf -m 5 -H "Authorization: Bearer $STRATA_KEY" \
-        "http://127.0.0.1:$PORT/v1/models" 2>/dev/null \
-        | python3 -c '
-import json, sys
-data = json.load(sys.stdin).get("data") or []
-print(data[0]["id"] if data and isinstance(data[0], dict) and isinstance(data[0].get("id"), str) else "")' 2>/dev/null
-}
-live=$(live_model)
-if [ -n "$live" ] && [ "$live" != "$MODEL_ID" ]; then
-    echo "strata-up: :$PORT serves '$live'; restarting with $MODEL_ID"
-    "$STRATA_CTL_DIR/strata-ctl" restart "$PORT" || die "server restart failed"
-    # Re-check: a restart that ignored the config would otherwise sail
-    # through and pi would start on a model the server is not actually
-    # serving (an empty answer = still loading, allowed).
-    live=$(live_model)
-    [ -z "$live" ] || [ "$live" = "$MODEL_ID" ] \
-        || die "server still serves '$live' after restart, expected $MODEL_ID (log: $HOME/Library/Logs/strata/serve-$PORT.log)"
-fi
-
-# --- 3. Exec pi wired to it -------------------------------------------------
+# --- 4. Exec pi wired to it -------------------------------------------------
 command -v pi >/dev/null 2>&1 || die "pi not found in PATH"
 exec pi --provider "$PI_PROVIDER_NAME" --model "$MODEL_ID" --thinking "$THINKING" "$@"

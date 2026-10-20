@@ -59,6 +59,7 @@ later: `./setup.sh --setup --model <PACK>` inside `~/.tools/strata`.
 
 ```sh
 strata-up                # start the server if needed, wire pi to it, exec pi
+CTX=256k strata-up       # serve a 256k window (and tell pi it is 256k)
 THINKING=high strata-up  # more thinking budget
 strata-ctl status        # is the server up? (default port 8080)
 strata-ctl stop          # graceful stop: SIGINT -> TERM -> KILL
@@ -90,11 +91,35 @@ manage it with `strata-ctl`, not the terminal.
 | any `STRATA_*` / `STRATA_METAL_*` | engine default | exported vars ride through to the server (arena size, prompt chunk, spec window, `HC_Q8`, ...) |
 | `THINKING` | medium | pi thinking level (strata-up) |
 | `PI_PROVIDER_NAME` | Strata | the models.json provider entry (strata-up) |
+| `CTX` | the config's `--max-context` | context to serve: `65536` / `128k` / `256k` / `1m`. `strata-ctl up` rewrites the run config with it (plus rope scaling past the trained length) and `strata-up` writes the same number to `models.json` as `contextWindow`. Past the trained window the model loses accuracy — see Gotchas. Because an exported `CTX` is a standing order, `strata-up` only restarts a live server for a `CTX` you actually passed, and never while it is busy |
+| `ROPE_SCALING` / `ROPE_SCALE` | auto (`yarn`, `CTX/TRAINED_CTX`) | only meaningful with `CTX` past `TRAINED_CTX` (default 262144, the trained length of the pack). `none`\|`linear`\|`yarn` and a number above 0, or `up` refuses: the engine exits at start on a type it does not know, and reads a non-number as no extension at all |
+| `CONV_CACHE_MIB` | 0 (off) | host RAM the engine may park finished conversations in (`--conversation-cache-mib`). `8192` is the documented recommendation; needs `--prompt-cache > 0`, which is the default |
+| `CONV_CACHE_SLOTS` / `CONV_CACHE_MIN_FREE_MIB` / `CONV_CACHE_MIN_TOKENS` / `CONV_CACHE_PARK_GAIN` | engine defaults (4 / 2560 / 0 / 0) | the other parking knobs; ignored while `CONV_CACHE_MIB` is off |
 
 **Context** lives in the run config (`--max-context` in
-`strata-<tag>.json`'s args), not a flag: change it by editing the config or
-re-running Strata's `./setup.sh --setup`, then `strata-ctl restart`.
-`strata-ctl status` reports a config-vs-engine context mismatch.
+`strata-<tag>.json`'s args), not a flag — so an exported `CTX` used to do
+nothing. `CTX=<n> strata-ctl up` now rewrites the config (the first write
+leaves a `strata-<tag>.json.pre-ctl.bak`; the plain `.bak` name belongs to
+Strata's own save, which overwrites it on every save) and prints what changed;
+the rewrite holds a lock and re-reads the config before swapping, so a save
+from Strata's own UI is applied on top of rather than overwritten by.
+A **live** server keeps the args it started with, so it says "restart to
+apply" instead of restarting your model out from under a running session.
+`strata-ctl status` shows `ctx` (config vs engine), `rope`, `park` and the
+engine's own free-VRAM figure the same way.
+
+The number matters twice: the engine allocates the K/V for it **at start**
+(~2.5 GiB per 64k tokens here, fp16 — see Gotchas), and pi sizes its
+compaction to the model's `contextWindow` in `models.json`, which defaults to
+**128000** when unset. Left alone, a 64k engine had a pi that thought it had
+128k (overflow at the server) and a 256k engine had one that compacted at 128k
+(half the window unused). So `strata-up` writes the number the engine will
+actually serve: the config's after a restart, the **live** one when the server
+is busy, when `/status` says nothing (silence is not proof of idle), or when
+the config merely drifted (Strata's own `--setup` resets `--max-context`) — a
+drifted config alone never restarts a shared engine. It restarts before writing
+`models.json`, so a context that will not fit cannot leave a dead port behind a
+file advertising it. `CTX=256k strata-up` is the whole change.
 
 ## Sampling: where the truth lives
 
@@ -127,6 +152,28 @@ manageable.
 
 ## Gotchas
 
+- **Context is allocated at start.** Raising `CTX` costs a restart, and the
+  K/V is fp16 on Metal: **~2.5 GiB per 64k tokens**, reserved before the first
+  token (measured here from the engine's own `vram_free_mib`: 21322 MiB free at
+  `--max-context 65536` against 13435 at `262144`, so ~41 MiB per 1024 tokens).
+  `--kv int8|q4_0|k8v4` and `--kv-grow` do **not** help here — those Metal
+  kernels are stubs and elastic K/V needs CUDA VMM — so the window is bounded
+  by RAM, not by a flag. **262144 is ~10.3 GiB**, 1m ~41 GiB. `strata-ctl
+  status` prints the live `vram` figure; trust it over the estimate `up` prints.
+- **Past the trained window the model gets worse**, not just slower. The pack
+  is trained to 262144; `CTX` above it gets rope scaling automatically
+  (`ROPE_SCALING=yarn`, `ROPE_SCALE=CTX/262144` rounded up to 0.01, both
+  overridable) which buys length, not accuracy. `TRAINED_CTX=<n> strata-ctl up`
+  changes that assumption for a different pack. A rope arg already in the
+  config that is not a type or not a number above 0 is refused on every `up`:
+  the engine either exits at start (so the server never comes back) or reads it
+  as 0 and runs the long window on the trained angles, silently.
+- **A busy server is not restarted for a context.** The port is shared, so
+  `strata-up` only restarts for a `CTX` you passed, only while `/status`
+  reports nothing in flight, and not at all if `/status` cannot be read; on any
+  of those it sizes pi to the live context and the config waits for
+  `strata-ctl restart`. A different **model** is a hard mismatch and does
+  restart, mid-turn if it has to (with a warning first).
 - **One request at a time** on the Mac build (`--parallel` is not ported);
   clients queue. pi's background delegates will queue behind each other —
   don't fan out parallel calls against it.
