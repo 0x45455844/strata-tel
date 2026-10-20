@@ -10,6 +10,8 @@ Polls /metrics and renders a compact dashboard:
     SSD). No GPU temp/power — those need root on macOS.
   - the last request's prompt/decode rates and draft acceptance
   - the conversation cache (reused prefix)
+  - a cold line while a request is running but the pack is streaming from the
+    SSD (the post-sleep state: slow, and it never recovers on its own)
   - one minute of history as ASCII sparklines (tok/s, disk MB/s)
 
 Usage:
@@ -195,6 +197,20 @@ def render(m: dict) -> str:
     if isinstance(hw.get("disk_write_mb"), (int, float)):
         disk += f"  write {hw['disk_write_mb']:.1f} MB/s"
     out.append(line("disk", disk, "~0 resident · sustained high = streaming from the SSD"))
+
+    # --- cold watchdog ---------------------------------------------------------
+    # Resident, the engine reads the mmap'd pack from RAM: ~0 MB/s and 60-90
+    # tok/s with the GPU busy. Not resident (the page cache went away while the
+    # Mac slept), it reads from the SSD: ~124 MB/s, ~31 tok/s, GPU starved at
+    # 16% — all three at once, on a live request. Measured 2026-10-20.
+    # It never catches up: demand-paging a random 16 KB fault costs ~1/57th of
+    # the engine's own sequential load, so the fix is a restart, not patience.
+    util, disk_mb = hw.get("gpu_util"), hw.get("disk_read_mb")
+    if (live.get("state") in ("reading", "generating")
+            and isinstance(disk_mb, (int, float)) and disk_mb > 40
+            and isinstance(util, (int, float)) and util < 50):
+        out.append(line("cold", f"streaming from the SSD ({disk_mb:.0f} MB/s, gpu {util:.0f}%)",
+                        "-> strata-ctl restart (it will not catch up on its own)"))
 
     # --- the last request -----------------------------------------------------
     recent = recent_request(m.get("requests") or [])

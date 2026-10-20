@@ -10,6 +10,14 @@
 #   strata-ctl stop    [PORT]   graceful stop: SIGINT (the server's Ctrl+C),
 #                               escalate to TERM, then KILL; frees the port
 #   strata-ctl restart [PORT]   stop (if running), then up
+#   strata-ctl warm    [PORT]   exit 0 when the live server is COLD: the Mac
+#                               slept with the server up, the mmap'd expert
+#                               pack left the page cache and the engine is
+#                               streaming it off the SSD. Prints one line
+#                               either way; exit 1 means warm or cannot tell.
+#                               Env: STRATA_WARM=0 never cold, STRATA_WARM_PROBE=0
+#                               trusts the sleep record and skips the throwaway
+#                               request (instant, and it can be wrong)
 #   strata-ctl logs    [PORT]   tail the serve log (Ctrl+C detaches)
 #   strata-ctl key     [PORT]   print the server API key (generates it if
 #                               missing); stored at
@@ -732,6 +740,115 @@ live_max_context() {
     live_metric max_context
 }
 
+# --- cold after a sleep -------------------------------------------------------
+# The expert pack is mmap'd (--mmap-experts): 82.5 GB of clean file pages, so
+# while the lid is shut the page cache is the OS's to drop. macOS owns the
+# record of that in `pmset -g log`, and the only entry that matters is a full
+# `Wake`: the ~5-second `DarkWake` maintenance windows keep RAM in self-refresh
+# and are not somebody opening the lid.
+#
+# The wake is only the hint. Nothing macOS exposes answers "did the cache
+# survive", so the engine's own telemetry decides — and the hint deliberately
+# errs towards waking it, because a needless probe costs seconds while a missed
+# one costs the session (that is the whole of the 2026-10-20 story: five hours
+# in a bag, then six minutes of 31 tok/s read as a hang).
+
+# The last full Wake macOS recorded, as an epoch; "" when the log has none.
+# Type-column exact, so `Wake Requests`, `WakeTime`, `MaintenanceWake` and
+# `DarkWake` are all out.
+last_wake_epoch() {
+    pmset -g log 2>/dev/null | python3 -c '
+import re, sys
+from datetime import datetime
+wake = ""
+for ln in sys.stdin:
+    if re.match(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) \S+ Wake\s+Wake from ", ln):
+        wake = ln[:19]
+print("" if not wake else int(datetime.strptime(wake, "%Y-%m-%d %H:%M:%S").timestamp()))' 2>/dev/null
+}
+
+# When the server process started, as an epoch; "" when there is no server.
+# ps is the ground truth: a stale pid file would report a start long before the
+# wake and call everything cold. `etime` and not `lstart` because lstart's field
+# order follows the locale (`Tue 20 Oct 22:33:06 2026` here, `%a %b %d` in the
+# manuals) while elapsed time is always [[dd-]hh:]mm:ss.
+server_start_epoch() {
+    pid=$(find_pid) || return 1
+    ps -o etime= -p "$pid" 2>/dev/null | python3 -c '
+import sys, time
+s = sys.stdin.read().strip()
+if not s:
+    sys.exit(1)
+days, _, rest = s.rpartition("-")
+secs = 0
+for part in rest.split(":"):
+    secs = secs * 60 + int(part)
+print(int(time.time()) - secs - (int(days) * 86400 if days else 0))' 2>/dev/null
+}
+
+# One throwaway request, then the engine's verdict on its own last request.
+# Cold iff the reply came slowly or the disk was busy; the margins are wide on
+# purpose, because the two states are far apart and nothing between them has
+# been seen (warm: 60-90 tok/s at ~0.5 MB/s; cold: 31.5 tok/s at 124 MB/s).
+# Echoes the measurement, exit 0 cold / 1 warm. A probe that never finished is
+# cold: a server that cannot do 64 tokens in two minutes is the failure mode.
+probe_cold() {
+    model=$(curl -sf -m 5 -H "Authorization: Bearer $(api_key_for)" "$BASE_URL/v1/models" 2>/dev/null \
+        | python3 -c 'import json,sys; d=json.load(sys.stdin).get("data") or []; print(d[0]["id"] if d else "")' 2>/dev/null)
+    [ -n "$model" ] || { echo "the model id could not be read"; return 0; }
+    # The words are filler; the shape (a prompt long enough to show up in the
+    # numbers, a reply long enough to time) is what is being measured.
+    if ! python3 -c '
+import json, sys
+json.dump({"model": sys.argv[1], "max_tokens": 64, "temperature": 0.0,
+           "messages": [{"role": "user",
+                         "content": "the quick brown fox jumps over the lazy dog. " * 20
+                                    + "\nCount from 1 to 40, one number per line."}]}, sys.stdout)' "$model" \
+        | curl -sf -m 120 -H "Authorization: Bearer $(api_key_for)" -H "Content-Type: application/json" \
+               --data-binary @- "$BASE_URL/v1/chat/completions" >/dev/null 2>&1; then
+        echo "the probe request did not finish"
+        return 0
+    fi
+    curl -sf -m 5 -H "Authorization: Bearer $(api_key_for)" "$BASE_URL/metrics" 2>/dev/null \
+        | python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+req = (m.get("requests") or [{}])[0]
+hw = m.get("hardware", {})
+tps, disk = req.get("decode_tok_s"), hw.get("disk_read_mb")
+num = lambda v, f: f.format(v) if isinstance(v, (int, float)) else "?"
+print("{} tok/s, disk {} MB/s".format(num(tps, "{:>5.1f}"), num(disk, "{:>5.1f}")))
+sys.exit(0 if (isinstance(tps, (int, float)) and tps < 45) or (isinstance(disk, (int, float)) and disk > 40) else 1)' 2>/dev/null
+}
+
+do_warm() {
+    [ "${STRATA_WARM:-1}" = 0 ] && { echo "warm   off (STRATA_WARM=0)"; return 1; }
+    ready || { echo "warm   nothing to check: :$PORT does not answer /health (strata-ctl up starts it warm)"; return 1; }
+    # /health answers while the model is still loading, and a probe against a
+    # loading engine fails for a reason that has nothing to do with the cache.
+    ctx=$(live_max_context)
+    { [ -n "$ctx" ] && [ "$ctx" != 0 ]; } || { echo "warm   the engine is still loading; nothing to check"; return 1; }
+    started=$(server_start_epoch)
+    [ -n "$started" ] || { echo "warm   cannot tell: the server's start time is not readable"; return 1; }
+    woke=$(last_wake_epoch)
+    if [ -z "$woke" ] || [ "$woke" -le "$started" ]; then
+        echo "warm   no full Wake since the server started ($(date -r "$started" '+%Y-%m-%d %H:%M:%S'))"
+        return 1
+    fi
+    slept=$(( woke - started ))
+    if [ "${STRATA_WARM_PROBE:-1}" = 0 ]; then
+        echo "cold   the Mac woke ${slept}s after the server started; probe skipped (STRATA_WARM_PROBE=0)"
+        return 0
+    fi
+    got=$(probe_cold)
+    if [ $? -eq 0 ]; then
+        echo "cold   the Mac woke ${slept}s after the server started; the probe read $got — restart"
+        return 0
+    fi
+    echo "warm   the Mac woke ${slept}s after the server started, but the pack is resident (probe: $got)"
+    return 1
+}
+
 do_status() {
     pid=$(find_pid) || {
         echo "port :$PORT  not running (no listener, no live pid file)"
@@ -837,6 +954,13 @@ print(", ".join(key + "=" + str(settings[key]) for key in sorted(settings)))' "$
         # (~41 MiB per 1024 tokens of fp16 here).
         vram=$(live_metric vram_free_mib)
         [ -n "$vram" ] && echo "vram   $vram MiB free with everything loaded"
+        # Cold after a sleep: the hint only. status reports, it does not occupy
+        # the server with a probe — `strata-ctl warm` is the one that measures.
+        woke=$(last_wake_epoch)
+        started=$(server_start_epoch)
+        if [ -n "$woke" ] && [ -n "$started" ] && [ "$woke" -gt "$started" ]; then
+            echo "cold?  the Mac woke $(( woke - started ))s after the server started — strata-ctl warm to check"
+        fi
     fi
     return 0
 }
@@ -905,6 +1029,7 @@ case "$cmd" in
     up) do_up ;;
     stop) do_stop ;;
     restart) do_stop; do_up ;;
+    warm) do_warm ;;
     logs) do_logs ;;
     key) do_key ;;
     *) echo "strata-ctl: unknown command: $cmd (try: strata-ctl help)" >&2; exit 1 ;;

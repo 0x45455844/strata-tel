@@ -43,6 +43,11 @@
 # the server is idle; otherwise pi is sized to what is live and the config
 # waits for a restart someone chooses.
 #
+# A live server that went cold while the Mac slept is restarted too — always,
+# and without the busy check the context change waits for, because a cold
+# engine cannot serve the turn in flight anyway (strata-ctl warm is the check;
+# STRATA_WARM=0 turns it off, PORT=8123 moves off a shared port).
+#
 # Extra arguments are passed to pi:  strata-up --continue
 #
 # NOTE: the server outlives this script and terminal; manage it with
@@ -244,6 +249,23 @@ if [ -n "$LIVE_CTX" ] && [ -n "$CTX_CFG" ] && [ "$LIVE_CTX" != "$CTX_CFG" ]; the
             CTX_PI="$CTX_CFG"
         fi
     fi
+fi
+
+# --- 2b. Cold after a sleep ---------------------------------------------------
+# The expert pack is mmap'd, so a lid-closed stretch drops 82.5 GB of clean
+# file pages out of the page cache and the engine goes back to serving — at SSD
+# speed, and for good: demand-paging the pack runs ~1/57th of the engine's own
+# sequential load, so a restart is strictly cheaper than waiting it out (31 tok/s
+# and six minutes of patience against 78 tok/s thirty seconds later).
+# After the model and context checks on purpose: if either already restarted
+# the server, the wake now predates it and this stays quiet.
+if cold=$("$STRATA_CTL_DIR/strata-ctl" warm "$PORT" 2>&1); then
+    echo "strata-up: $cold"
+    "$STRATA_CTL_DIR/strata-ctl" restart "$PORT" || die "server restart failed"
+else
+    # A wake was seen and the pack survived: worth one line, because it is the
+    # answer to "why was the first request slow" before anyone has to ask it.
+    case "$cold" in warm*woke*) echo "strata-up: $cold" ;; esac
 fi
 
 # --- 3. Write the Strata provider into models.json -------------------------
