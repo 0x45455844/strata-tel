@@ -4,7 +4,8 @@
 #
 # What it does:
 #   1. checks the box (arm64, macOS 15+, git, python3)
-#   2. installs the scripts from this repo into ~/.local/bin
+#   2. links the scripts from this repo into ~/.local/bin (symlinks, so a repo
+#      edit or commit is live on PATH at once and an install cannot go stale)
 #   3. the one-time engine install, if $STRATA_HOME is missing:
 #        git clone https://github.com/Niko1221/Strata  ~/.tools/strata
 #        cd ~/.tools/strata && ./setup.sh --yes --model <PACK> --context <CTX>
@@ -51,17 +52,20 @@ echo "==> box: $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, macOS $(sw_v
 
 SRC_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 DEST_DIR="$HOME/.local/bin"
-for script in strata-ctl strata-up strata-tel; do
+for script in strata-ctl strata-up strata-tel strata-prune; do
     [ -f "$SRC_DIR/$script" ] || die "missing $script next to setup.sh"
 done
 
 # --- 1. Scripts first ----------------------------------------------------------
+# Symlinks, not copies: this repo is the source of truth, so editing or
+# committing a script here changes what PATH runs, and an install can never
+# fall behind the repo it came from.
 mkdir -p "$DEST_DIR"
-for script in strata-ctl strata-up strata-tel; do
-    cp "$SRC_DIR/$script" "$DEST_DIR/$script"
-    chmod +x "$DEST_DIR/$script"
+for script in strata-ctl strata-up strata-tel strata-prune; do
+    chmod +x "$SRC_DIR/$script"
+    ln -sfn "$SRC_DIR/$script" "$DEST_DIR/$script"
 done
-echo "==> installed strata-ctl / strata-up / strata-tel -> $DEST_DIR"
+echo "==> linked strata-ctl / strata-up / strata-tel / strata-prune -> $DEST_DIR"
 case ":$PATH:" in
     *":$DEST_DIR:"*) ;;
     *) echo "    note: add $DEST_DIR to PATH if it is not there yet" ;;

@@ -1,0 +1,250 @@
+#!/usr/bin/env python3
+"""strata-prune — drop the model files Strata's setup downloaded and the running engine never reads.
+
+Setup keeps the Hugging Face shards it repacked.  The engine then reads the repacked file
+(--native, one expert per GPU request) and only the shard that still carries something unique
+(--ple-gguf: the 28.8 GB n-gram table).  The other shards are build inputs: nothing opens them,
+so they sit there at 46 GB a copy.  Same for mtp/tensors, the BF16 tensors the draft layer was
+built from before it was quantised to mtp-q2_0.gguf.
+
+Dry run by default: it prints what it would remove and why nothing else qualifies.  --yes deletes.
+
+    strata-prune              # report only
+    strata-prune --yes        # delete, and write RESTORE.md with the URLs and SHA-256s
+    strata-prune --keep-mtp   # leave mtp/tensors alone (the draft's BF16 source, ~5 GB)
+
+It refuses to touch a file any strata-*.json names, a pack whose native_experts.txt still points
+at a shard, a file some process has open, or a folder with a download (.part) or a repack lock in
+it.  A removed shard comes back with one `hf download` (RESTORE.md prints the command); a full
+`setup.sh --setup` re-fetches it too.
+"""
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from datetime import date
+from pathlib import Path
+
+SHARD = re.compile(r"-0000\d-of-0000\d\.gguf$")
+HF_REPO = "unsloth/Qwen3.8-Flash-Next-GGUF"
+
+
+def die(msg, hint=None):
+    print(f"strata-prune: {msg}", file=sys.stderr)
+    if hint:
+        print(f"  {hint}", file=sys.stderr)
+    return 1
+
+
+def gib(n):
+    return f"{n / 2**30:.1f} GiB"
+
+
+def data_dir():
+    """Strata's data folder, the same one setup.py writes to settings.json."""
+    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "strata" / "settings.json"
+    try:
+        d = json.loads(cfg.read_text(encoding="utf-8")).get("data_dir")
+        if d and Path(d).is_dir():
+            return Path(d)
+    except (OSError, ValueError):
+        pass
+    return Path.home() / "Weights" / "strata"
+
+
+def strata_homes():
+    """The Strata checkouts whose strata-*.json configs own the model files."""
+    out = []
+    try:
+        s = json.loads((Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "strata"
+                        / "settings.json").read_text(encoding="utf-8"))
+        out += [Path(p) for p in s.get("installs") or []]
+    except (OSError, ValueError):
+        pass
+    out.append(Path(os.environ.get("STRATA_HOME") or Path.home() / ".tools" / "strata"))
+    return [p for p in dict.fromkeys(out) if p.is_dir()]
+
+
+def pinned_revision():
+    """The revision setup.py pins HF_REPO to, so RESTORE.md asks for the bytes it checked."""
+    for home in strata_homes():
+        try:
+            txt = (home / "setup.py").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        m = re.search(rf'"{re.escape(HF_REPO)}":\s*"([0-9a-f]{{40}})"', txt)
+        if m:
+            return m.group(1)
+    return "main"
+
+
+def named_paths():
+    """Every path a strata-*.json names: the engine's exe, its args, the vision encoder's files.
+    These are the files the server opens; a prune that removed one of them would break the start."""
+    named, packs = set(), []
+    for home in strata_homes():
+        for f in sorted(glob.glob(str(home / "strata-*.json"))):
+            try:
+                cfg = json.loads(Path(f).read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if not cfg.get("args"):
+                continue                                   # not a model config
+            for v in [cfg.get("exe"), cfg.get("tokenizer"), *(cfg.get("args") or [])]:
+                if isinstance(v, str) and v.startswith("/") and ("/" in v[1:]):
+                    named.add(Path(v).resolve())
+            for v in (cfg.get("vision") or {}).values():
+                if isinstance(v, str) and v.startswith("/") and ("/" in v[1:]):
+                    named.add(Path(v).resolve())
+            args = cfg.get("args") or []
+            for i, a in enumerate(args):
+                if a == "--pack" and i + 1 < len(args):
+                    packs.append(Path(args[i + 1]))
+    return named, packs
+
+
+def pack_is_self_contained(pack):
+    """native_experts.txt v3: 8 fields = the expert blob is at an absolute offset inside the repacked
+    file; a 9th field names a shard beside it, and that shard has to stay."""
+    try:
+        lines = (pack / "native_experts.txt").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False, f"{pack} has no native_experts.txt"
+    for ln in lines:
+        if ln.startswith("#") or not ln.strip():
+            continue
+        if len(ln.split()) > 8:
+            return False, f"{pack.name}/native_experts.txt still reads a shard (line: {ln[:60]} ...)"
+    return True, ""
+
+
+def open_by(paths):
+    """The processes holding any of these files open, as {path: [pid, ...]}."""
+    held = {}
+    for p in paths:
+        r = subprocess.run(["lsof", "-t", "--", str(p)],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        pids = [x for x in r.stdout.split() if x.strip()]
+        if pids:
+            held[p] = pids
+    return held
+
+
+def hf_path(f):
+    """The file's path inside the Hugging Face repository: its pack's folder, then the file.  Setup
+    downloads <repo>/<pack>/<name> straight into models/<pack>/, so this is what `hf download` wants."""
+    m = re.search(r"-(UD-[A-Z0-9_]+|IQ[A-Z0-9_]+|Q\d[A-Z0-9_]*|NVFP4)-0000\d-of-0000\d\.gguf$", f.name)
+    return f"{m.group(1)}/{f.name}" if m else f.name
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="strata-prune", description=__doc__.splitlines()[2])
+    ap.add_argument("--yes", action="store_true", help="delete (default: report only)")
+    ap.add_argument("--keep-mtp", action="store_true", help="leave mtp/tensors alone")
+    ap.add_argument("--data-dir", default=None, help="Strata's data folder (default: settings.json's data_dir)")
+    a = ap.parse_args()
+
+    data = Path(a.data_dir) if a.data_dir else data_dir()
+    if not data.is_dir():
+        return die(f"no Strata data folder at {data}", "run with --data-dir <folder>")
+    named, packs = named_paths()
+    if not named:
+        return die("no strata-*.json config found", "set STRATA_HOME or check ~/.config/strata/settings.json")
+
+    print(f"strata-prune: data {data}")
+    print(f"              configs name {len(named)} paths (never touched)")
+
+    # every pack must be self-contained, or a shard is live and this is not our business
+    for p in packs:
+        ok, why = pack_is_self_contained(p)
+        if not ok:
+            return die(why, "the experts are read from the shards: nothing here is a build input yet")
+    if packs:
+        print(f"              {len(packs)} pack(s) read all their experts from the repacked file")
+
+    models = data / "models"
+    keep, cand = [], []
+    for f in sorted(models.glob("*/*.gguf")):
+        if f in named:
+            keep.append((f, "named by a config"))
+        elif not SHARD.search(f.name):
+            keep.append((f, "not a split shard"))
+        else:
+            cand.append(f)
+
+    mtp_t = data / "mtp" / "tensors"
+    mtp_gguf = data / "mtp" / "mtp-q2_0.gguf"
+    if not a.keep_mtp and mtp_t.is_dir():
+        if mtp_gguf.is_file():                             # the quantised draft is what the engine maps
+            cand.append(mtp_t)
+        else:
+            print(f"  keep  mtp/tensors: the draft layer ({mtp_gguf.name}) is not built yet")
+
+    held = open_by([f for f in cand if f.is_file()])
+    if held:
+        for p, pids in held.items():
+            print(f"  held  {p.name} open by pid {' '.join(pids)}", file=sys.stderr)
+        return die("the engine has a candidate open", "nothing was removed; check the config's --ple-gguf")
+
+    for p in models.glob("*"):
+        if list(p.glob("*.part")) or list(p.glob("*.repack.lock")):
+            return die(f"{p} has a download or repack in flight", "wait for setup to finish")
+
+    total = 0
+    for f in cand:
+        n = sum(q.stat().st_size for q in f.rglob("*") if q.is_file()) if f.is_dir() else f.stat().st_size
+        total += n
+        print(f"  drop  {f.relative_to(data)}  {gib(n)}")
+    for f, why in keep:
+        print(f"  keep  {f.relative_to(data)}  {gib(f.stat().st_size)}  ({why})")
+    print(f"\n{'would free' if not a.yes else 'freeing'} {gib(total)}   "
+          f"(volume: {gib(shutil.disk_usage(str(data)).used)} used, {gib(shutil.disk_usage(str(data)).free)} free)")
+
+    if not cand:
+        print("nothing to remove — this install is already pruned")
+        return 0
+    if not a.yes:
+        print("dry run: nothing was removed.  Re-run with --yes.")
+        return 0
+
+    # RESTORE.md first: the URLs and the hashes setup checked, so a shard is one command back
+    rev = pinned_revision()
+    dest = models / "strata-restore"
+    lines = [f"# Strata build inputs removed by strata-prune ({date.today()})", "",
+             f"Source: `{HF_REPO}` at revision `{rev}` (the repository keeps each pack in its own", 
+             "folder).  Setup's `.done` marks stayed beside every removed file and carry the same",
+             "SHA-256, so a restored file needs no re-hash.  Nothing running reads these: `./setup.sh`",
+             "with no args and `./update.sh` never ask for them — only a full `--setup` re-run does.", "",
+             "```sh", f"hf download {HF_REPO} --revision {rev} \\"]
+    for f in cand:
+        if not f.is_dir():
+            lines.append(f"  '{hf_path(f)}' \\")
+    first_file = next((f for f in cand if not f.is_dir()), None)
+    lines += [f"  --local-dir {dest}", "",
+              f"mv {dest}/*/*.gguf {first_file.parent}/          # back where they came from" if first_file
+              else f"# (no shard was removed)",
+              "```", ""]
+    for f in cand:
+        if f.is_dir():
+            lines.append(f"- `{f.relative_to(data)}` — the draft layer's BF16 source.  The engine reads "
+                         f"`mtp/{mtp_gguf.name}` and `mtp/rt/` instead; `tools/mtp_fetch.py` refetches it.")
+        else:
+            lines.append(f"- `{f.relative_to(data)}` ({gib(f.stat().st_size)}) — experts that already sit "
+                         f"inside the repacked file the engine maps.")
+    (models / "RESTORE.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"wrote {models / 'RESTORE.md'}")
+
+    for f in cand:                                         # the .done marks stay: they hold the SHA-256
+        shutil.rmtree(f) if f.is_dir() else f.unlink()
+    free = shutil.disk_usage(str(data)).free
+    print(f"removed {len(cand)} item(s), {gib(total)} gone — {gib(free)} free on this volume")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

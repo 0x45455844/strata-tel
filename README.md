@@ -35,8 +35,8 @@ the OS file cache. It is required, not a knob. Budget disk for it.
 
 ```sh
 git clone <this repo> ~/.tools/strata-tel && cd ~/.tools/strata-tel
-./setup.sh                       # scripts into ~/.local/bin, then asks about
-                                 # the one-time engine install
+./setup.sh                       # links the scripts into ~/.local/bin, then
+                                 # asks about the one-time engine install
 ./setup.sh INSTALL=1             # ...and runs it (model download + build +
                                  # first start; tens of GB, ~15 min build)
 ```
@@ -53,7 +53,9 @@ Strata's setup builds the engine, downloads the model + n-gram table,
 repacks, writes `strata-<tag>.json` + `run-<tag>.sh`, and starts the server.
 Disk budget: ~120 GB (Q4) to ~300 GB (Q6). Another model or new settings
 later: `./setup.sh --setup --model <PACK>` inside `~/.tools/strata`.
-`setup.sh` is idempotent — re-run after a `git pull`.
+`setup.sh` is idempotent, and it **links** the scripts rather than copying
+them: after a `git pull` the new versions are already on PATH, so re-run it
+only to add a script, to repair a link, or to set up the engine.
 
 ## Daily use
 
@@ -70,6 +72,8 @@ strata-tel               # live dashboard: state, GPU working set, disk MB/s,
                          # conversation cache, tok/s sparklines
 strata-tel --once        # single snapshot
 strata-tel --prometheus  # raw /metrics/prometheus
+strata-prune             # report the setup build inputs nothing reads (dry run)
+strata-prune --yes       # remove them: ~62 GiB on a UD-Q4_K_XL install
 ```
 
 `splash` keeps port 8100; Strata defaults to 8080 — they run side by side.
@@ -196,3 +200,6 @@ manageable.
 - `strata-up` — the everyday launcher: models.json + server + `exec pi`
 - `strata-tel` — live /metrics dashboard (Apple hardware, conversation
   cache, sparklines)
+- `strata-prune` — drop the files setup downloaded and the engine never
+  opens (the repacked shards, the draft's BF16 tensors). Dry run unless
+  `--yes`; writes `models/RESTORE.md` with the pinned URLs and hashes.
