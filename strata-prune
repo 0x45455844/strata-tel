@@ -83,6 +83,56 @@ def pinned_revision():
     return "main"
 
 
+def source_info(data):
+    """(repo, revision, path_prefix, warnings) for one data folder.  A folder setup filled
+    itself carries nothing: the pinned Unsloth repository and revision are then the truth.  A
+    folder built from another repository's files (a --gguf-dir install, e.g. an abliterated
+    pack) says so in its SOURCE file, so RESTORE.md names the bytes that are actually on this
+    disk.  `key value`, `key: value` and a tab all parse; a key this does not know is a
+    warning and a line in RESTORE.md, never a silent default — a wrong repository here prints a
+    restore command that can never work."""
+    repo, rev, prefix, notes = HF_REPO, pinned_revision(), None, []
+    from_repo = False
+    try:
+        text = (data / "SOURCE").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    for no, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 and ":" in line:
+            parts = line.split(":", 1)
+        if len(parts) != 2:
+            notes.append(f"SOURCE:{no}: '{line}' is not 'key value'")
+            continue
+        key, val = parts[0].strip().rstrip(":").lower(), parts[1].strip()
+        if key == "repo":
+            repo, from_repo = val, True
+        elif key == "revision":
+            rev = val
+        elif key == "path_prefix":
+            prefix = val.strip("/")
+        else:
+            notes.append(f"SOURCE:{no}: unknown key '{key}' (known: repo, revision, path_prefix)")
+    if from_repo and rev == pinned_revision():    # another repository at Unsloth's commit
+        notes.append(f"SOURCE names {repo} but no revision: asking for 'main' rather than the "
+                     f"revision pinned for {HF_REPO}")
+        rev = "main"
+    return repo, rev, prefix, notes
+
+
+def restore_path(f, prefix):
+    """(path inside the repository, is_the_exact_one).  A SOURCE prefix belongs to the pack
+    folder it was written for; using it for a second pack in the same data folder would name a
+    path that repository does not have, so a folder whose name does not match falls back to the
+    file-name rule and says so."""
+    if prefix and f.parent.name == prefix.rsplit("/", 1)[-1]:
+        return f"{prefix}/{f.name}", True
+    return hf_path(f), not prefix
+
+
 def named_paths():
     """Every path a strata-*.json names: the engine's exe, its args, the vision encoder's files.
     These are the files the server opens; a prune that removed one of them would break the start."""
@@ -137,7 +187,8 @@ def open_by(paths):
 
 def hf_path(f):
     """The file's path inside the Hugging Face repository: its pack's folder, then the file.  Setup
-    downloads <repo>/<pack>/<name> straight into models/<pack>/, so this is what `hf download` wants."""
+    downloads <repo>/<pack>/<name> straight into models/<pack>/, so this is what `hf download`
+    wants.  Only exact for a folder setup filled itself; restore_path() prefers SOURCE."""
     m = re.search(r"-(UD-[A-Z0-9_]+|IQ[A-Z0-9_]+|Q\d[A-Z0-9_]*|NVFP4)-0000\d-of-0000\d\.gguf$", f.name)
     return f"{m.group(1)}/{f.name}" if m else f.name
 
@@ -213,22 +264,40 @@ def main():
         return 0
 
     # RESTORE.md first: the URLs and the hashes setup checked, so a shard is one command back
-    rev = pinned_revision()
+    repo, rev, prefix, notes = source_info(data)
     dest = models / "strata-restore"
-    lines = [f"# Strata build inputs removed by strata-prune ({date.today()})", "",
-             f"Source: `{HF_REPO}` at revision `{rev}` (the repository keeps each pack in its own", 
-             "folder).  Setup's `.done` marks stayed beside every removed file and carry the same",
-             "SHA-256, so a restored file needs no re-hash.  Nothing running reads these: `./setup.sh`",
-             "with no args and `./update.sh` never ask for them — only a full `--setup` re-run does.", "",
-             "```sh", f"hf download {HF_REPO} --revision {rev} \\"]
+    header = [f"# Strata build inputs removed by strata-prune ({date.today()})", "",
+              f"Source: `{repo}` at revision `{rev}` (the repository keeps each pack in its own",
+              "folder).  Setup's `.done` marks stayed beside every removed file and carry the same",
+              "SHA-256, so a restored file needs no re-hash.  Nothing running reads these: `./setup.sh`",
+              "with no args and `./update.sh` never ask for them — only a full `--setup` re-run does."]
+    if prefix:
+        header += ["", "This folder was installed from another repository's files: every shard's `.done`",
+                   "also carries an `actual sha256` line, the hash of the bytes that are really here."]
+    for n in notes:
+        print(f"strata-prune: warning: {n}", file=sys.stderr)
+        header += ["", f"> warning: {n}"]
+    lines = header + [""]
+
+    # One block per local pack folder, each with its own --local-dir: a restored
+    # shard can then only land in the folder it came from.
+    groups = {}
     for f in cand:
         if not f.is_dir():
-            lines.append(f"  '{hf_path(f)}' \\")
-    first_file = next((f for f in cand if not f.is_dir()), None)
-    lines += [f"  --local-dir {dest}", "",
-              f"mv {dest}/*/*.gguf {first_file.parent}/          # back where they came from" if first_file
-              else f"# (no shard was removed)",
-              "```", ""]
+            groups.setdefault(f.parent, []).append(f)
+    for folder, files in groups.items():
+        paths = [restore_path(f, prefix) for f in files]
+        if prefix and not all(exact for _, exact in paths):
+            print(f"strata-prune: note: {folder.name} does not match SOURCE's path_prefix "
+                  f"{prefix}; its paths come from the file names", file=sys.stderr)
+        dest_i = dest / folder.name
+        lines += ["```sh", f"hf download {repo} --revision {rev} \\"]
+        lines += [f"  '{p}' \\" for p, _ in paths]
+        lines += [f"  --local-dir {dest_i}", "",
+                  f"mv {dest_i}/*/*.gguf {folder}/          # back where they came from",
+                  "```", ""]
+    if not groups:
+        lines += ["```sh", "# (no shard was removed)", "```"]
     for f in cand:
         if f.is_dir():
             lines.append(f"- `{f.relative_to(data)}` — the draft layer's BF16 source.  The engine reads "

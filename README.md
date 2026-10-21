@@ -76,6 +76,40 @@ strata-prune             # report the setup build inputs nothing reads (dry run)
 strata-prune --yes       # remove them: ~62 GiB on a UD-Q4_K_XL install
 ```
 
+## Two models, one at a time
+
+Each installed model is one run config: `~/.tools/strata/strata-<tag>.json`. With
+one config there is nothing to choose; with two or more, `strata-up` asks:
+
+```text
+strata-up: which model for port 8080?
+  1) unsloth-ud-q4_k_xl         qwen3.8-flash-next-unsloth-ud-q4_k_xl  ctx 262144   <- live on :8080
+  2) huihui-ud-q4_k_xl          qwen3.8-flash-next-huihui-ud-q4_k_xl  ctx 262144
+strata-up: choice [1], or paste a config tag:
+```
+
+- **The default is whatever the port already serves**, so choosing it asks
+  nothing of the running engine. Picking the other one does: one engine, one
+  model, and a cold load takes minutes. (A server that went cold while the Mac
+  slept is still restarted — that is `strata-ctl warm`'s call, not the choice.)
+- **Off a terminal there is no question.** `strata-up` reads `/v1/models` and
+  launches the config that answers — which is what a scout, a script or a pipe
+  wants: land on what is up rather than guess. A server that is up but still
+  loading is waited for (`STRATA_UP_WAIT`, default 180 s). Nothing live and
+  nothing named? It stops and lists the tags instead of picking one for you.
+- **One provider, one model.** The `Strata` entry in `models.json` is rewritten
+  to hold exactly the model this launch chose, so pi has no second entry to
+  switch to mid-session and no stale id to trip over. A model change is a new
+  `strata-up`, never a `/model`.
+- **Rehearse it without touching anything:** `STRATA_UP_DRY=1 strata-up` makes
+  the choice, prints it, and stops before the server or `models.json`.
+
+A second model installed from another repository (the abliterated pack) keeps
+its own data folder and its own scripts — see `~/Weights/strata-huihui/README.md`
+(`pull-abliterated.sh`, `install-abliterated.sh`). Point `strata-prune` at that
+folder (`strata-prune --data-dir ~/Weights/strata-huihui`) and it reads its
+`SOURCE` file, so the `RESTORE.md` names the bytes that are really there.
+
 `splash` keeps port 8100; Strata defaults to 8080 — they run side by side.
 The first `up` after boot is slow (the engine maps the pack and macOS warms
 the file cache: minutes, the Mac feels sluggish — expected). `strata-ctl up`
@@ -88,15 +122,17 @@ manage it with `strata-ctl`, not the terminal.
 | --- | --- | --- |
 | `PORT` / `STRATA_PORT` | 8080 | server port |
 | `STRATA_HOME` | `~/.tools/strata` | the Strata install |
-| `STRATA_MODEL` | single run config | run config tag (`strata-<tag>.json`); needed once two models are installed |
+| `STRATA_MODEL` | single run config | run config tag (`strata-<tag>.json`). Unset with one config: that one. Unset with several: asked on a terminal, and off a terminal the model the port reports is adopted (see *Two models, one at a time*) |
 | `STRATA_API_KEY` | per-port key file | the key the server runs with (`strata-ctl key`) |
 | `TEMPERATURE` / `TOP_P` / `TOP_K` / `SEED` / `MAX_TOKENS` | engine/Chat defaults | sampling — written by `strata-ctl up` into the server's `strata-<tag>.shared-settings.json` (the server's canonical store, persisted by `POST /settings` too); `status` shows the effective values |
 | `REASONING_EFFORT` | engine default | `none` \| `low` \| `medium` \| `high` |
 | any `STRATA_*` / `STRATA_METAL_*` | engine default | exported vars ride through to the server (arena size, prompt chunk, spec window, `HC_Q8`, ...) |
 | `THINKING` | medium | pi thinking level (strata-up) |
 | `PI_PROVIDER_NAME` | Strata | the models.json provider entry (strata-up) |
-| `CTX` | the config's `--max-context` | context to serve: `65536` / `128k` / `256k` / `1m`. `strata-ctl up` rewrites the run config with it (plus rope scaling past the trained length) and `strata-up` writes the same number to `models.json` as `contextWindow`. Past the trained window the model loses accuracy — see Gotchas. Because an exported `CTX` is a standing order, `strata-up` only restarts a live server for a `CTX` you actually passed, and never while it is busy |
-| `ROPE_SCALING` / `ROPE_SCALE` | auto (`yarn`, `CTX/TRAINED_CTX`) | only meaningful with `CTX` past `TRAINED_CTX` (default 262144, the trained length of the pack). `none`\|`linear`\|`yarn` and a number above 0, or `up` refuses: the engine exits at start on a type it does not know, and reads a non-number as no extension at all |
+| `STRATA_UP_DRY` | off | set: make the model choice, print it, stop before the server and models.json (strata-up) |
+| `STRATA_UP_WAIT` | 180 | seconds a non-terminal `strata-up` waits for a server that is up but still loading to report its model id |
+| `CTX` | the config's `--max-context` | context to serve: `65536` / `128k` / `256k` / `1m`. `strata-ctl up` rewrites the run config with it (plus rope scaling past the trained length, **which the Metal engine ignores**) and `strata-up` writes the same number to `models.json` as `contextWindow`. Past the trained window the model loses accuracy — see Gotchas. Because an exported `CTX` is a standing order, `strata-up` only restarts a live server for a `CTX` you actually passed, and never while it is busy |
+| `ROPE_SCALING` / `ROPE_SCALE` | auto (`yarn`, `CTX/TRAINED_CTX`) | only meaningful with `CTX` past `TRAINED_CTX` (default 262144, the trained length of the pack). `none`\|`linear`\|`yarn` and a number above 0, or `up` refuses: the engine exits at start on a type it does not know, and reads a non-number as no extension at all. **The Metal engine ignores both** — it logs the scaling and reads an unscaled table of its own, so past the trained length the angles are raw extrapolation (see Gotchas) |
 | `CONV_CACHE_MIB` | 0 (off) | host RAM the engine may park finished conversations in (`--conversation-cache-mib`). `8192` is the documented recommendation; needs `--prompt-cache > 0`, which is the default |
 | `CONV_CACHE_SLOTS` / `CONV_CACHE_MIN_FREE_MIB` / `CONV_CACHE_MIN_TOKENS` / `CONV_CACHE_PARK_GAIN` | engine defaults (4 / 2560 / 0 / 0) | the other parking knobs; ignored while `CONV_CACHE_MIB` is off |
 
@@ -149,6 +185,8 @@ per-request fields (which win over all). So:
 | `~/Library/Application Support/Strata/api-keys/<port>` | per-port API key (generated once, `strata-ctl key`) |
 | `~/.pi/agent/models.json` | the `Strata` provider entry + API key, maintained by `strata-up` (first edit keeps a `.bak`) |
 | `~/.tools/strata/` | the Strata install (engine, venv, model files, `strata-<tag>.json`, `run-<tag>.sh`, `strata-<tag>.shared-settings.json`) |
+| `~/Weights/strata/` | the first model's data folder (packs, repacks, MTP, GGUF shards) |
+| `~/Weights/strata-<other>/` | a second model's data folder, with `SOURCE` (where its files came from) and `STATUS`/`PULLED_OK` while it is being pulled |
 
 `status`/`stop` do not trust the pid file alone: the port listener is the
 ground truth, so an orphaned server from a crashed terminal is still
@@ -164,10 +202,19 @@ manageable.
   kernels are stubs and elastic K/V needs CUDA VMM — so the window is bounded
   by RAM, not by a flag. **262144 is ~10.3 GiB**, 1m ~41 GiB. `strata-ctl
   status` prints the live `vram` figure; trust it over the estimate `up` prints.
-- **Past the trained window the model gets worse**, not just slower. The pack
-  is trained to 262144; `CTX` above it gets rope scaling automatically
-  (`ROPE_SCALING=yarn`, `ROPE_SCALE=CTX/262144` rounded up to 0.01, both
-  overridable) which buys length, not accuracy. `TRAINED_CTX=<n> strata-ctl up`
+- **Past the trained window the model gets worse**, not just slower — and on a
+  Mac, worse than the rope args imply. The pack is trained to 262144 and `CTX`
+  above it writes rope scaling into the config (`ROPE_SCALING=yarn`,
+  `ROPE_SCALE=CTX/262144` rounded up to 0.01, both overridable), **but the
+  Metal engine ignores it**: engine 0.1.45-metal parses `--rope-scaling` and
+  `--rope-scale`, prints `rope scaling yarn, factor 2`, and the decode window
+  builds its own cos/sin table from the raw frequency base instead
+  (`metal/src/engine/window.cpp:489`, with the `rope_table_set()` hook an empty
+  stub at `setup_host.cpp:152`). So past 262144 the window runs the trained
+  angles as **raw extrapolation** — long-range recall falls off, not just
+  speed — where even a working YaRN would only have bought length, not
+  accuracy. `strata-ctl` says so on `up` and in `status`; the fix is upstream.
+  **262144 is the ceiling to plan around.** `TRAINED_CTX=<n> strata-ctl up`
   changes that assumption for a different pack. A rope arg already in the
   config that is not a type or not a number above 0 is refused on every `up`:
   the engine either exits at start (so the server never comes back) or reads it

@@ -11,7 +11,11 @@
 #                    side by side)
 #   STRATA_HOME      the Strata install, default ~/.tools/strata
 #   STRATA_MODEL     the run config tag (strata-<tag>.json's stem minus
-#                    'strata-'); unset = the single config in $STRATA_HOME
+#                    'strata-'). Unset with one config in $STRATA_HOME: that one.
+#                    Unset with two or more: asked on a terminal (the model the
+#                    port already serves is the default), and off a terminal the
+#                    live server's own model is adopted — a scout, a script or a
+#                    pipe lands on what is actually up instead of failing.
 #   TEMPERATURE / TOP_P / TOP_K / SEED / MAX_TOKENS / REASONING_EFFORT
 #                    sampling — server-side truth, applied by strata-ctl up
 #                    to strata-<tag>.shared-settings.json (nothing sampling
@@ -20,6 +24,12 @@
 #   THINKING         pi thinking level: off|minimal|low|medium|high|xhigh|max,
 #                    default medium
 #   PI_PROVIDER_NAME provider entry in models.json, default Strata
+#   STRATA_UP_DRY    set to anything: make the choice, print it, stop there. The
+#                    menu and the adoption rule without touching a server or
+#                    models.json
+#   STRATA_UP_WAIT   seconds to wait for a server that is up but still loading
+#                    to report its model id when stdin is not a terminal,
+#                    default 180
 #   CTX              the context to serve: 65536 | 128k | 256k | 1m. Applied to
 #                    the run config by strata-ctl up (with rope scaling past the
 #                    trained length) and written to models.json as the model's
@@ -35,6 +45,10 @@
 # API key: the server always runs with its per-port key (strata-ctl key,
 # stored under ~/Library/Application Support/Strata/api-keys/); strata-up
 # writes that key into models.json so pi/scout authenticate against it.
+#
+# One provider, one model, no swap mid-session: the model is chosen once, here,
+# and the provider in models.json ends up holding exactly that one model, so pi
+# has no second entry to switch to. Changing model means a new strata-up.
 #
 # The model id in models.json is the run config's model_name — the id the
 # server reports in /v1/models. A live server serving another model is a hard
@@ -71,7 +85,139 @@ CTX=$(printf '%s' "$CTX" | tr -d '[:space:]')
 STRATA_CTL_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 MODELS_JSON="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/models.json"
 
-# --- 0. Resolve the run config: tag, model id, vision ---------------------
+# The per-port server key (strata-ctl generates it when missing). Read before
+# the model is picked: "which model?" is answered from the live server when
+# nobody is watching, and that probe is authenticated.
+STRATA_KEY=$("$STRATA_CTL_DIR/strata-ctl" key "$PORT") || die "failed to read strata api key"
+
+# The id the server reports in /v1/models ("" while it is still loading, or is
+# not up at all — silence, not a refusal).
+live_model() {
+    curl -sf -m 5 -H "Authorization: Bearer $STRATA_KEY" \
+        "http://127.0.0.1:$PORT/v1/models" 2>/dev/null \
+        | python3 -c '
+import json, sys
+data = json.load(sys.stdin).get("data") or []
+print(data[0]["id"] if data and isinstance(data[0], dict) and isinstance(data[0].get("id"), str) else "")' 2>/dev/null
+}
+
+# --- 0a. Which model? ------------------------------------------------------
+# One choice, made once, before anything is written or restarted. A single run
+# config needs no question; several get splash-up's menu on a terminal, and off
+# a terminal the model the port already serves is adopted — the running engine
+# is the truth about what is up, and restarting a shared engine to satisfy a
+# guess is not a script's or a scout's call to make.
+
+# One line per run config: tag <TAB> model id <TAB> context. shared-settings and
+# .bak files are not configs (the rule strata-ctl's resolve_config uses too).
+# Every other strata-*.json gets a row even when it cannot be read, so this
+# table and step 0b always count the same set of configs.
+config_table() {
+    STRATA_HOME="$STRATA_HOME" python3 - <<'PY'
+import glob, json, os
+for path in sorted(glob.glob(os.path.join(os.environ["STRATA_HOME"], "strata-*.json"))):
+    if path.endswith(".shared-settings.json") or path.endswith(".bak"):
+        continue
+    tag = os.path.basename(path)[len("strata-"):-len(".json")]
+    try:
+        cfg = json.load(open(path))
+    except (OSError, ValueError):
+        print(f"{tag}\t<unreadable>\t")
+        continue
+    if not cfg.get("model_name"):
+        print(f"{tag}\t<no model_name>\t")
+        continue
+    args = [str(a) for a in (cfg.get("args") or [])]
+    ctx = ""
+    for i, a in enumerate(args):
+        if a == "--max-context" and i + 1 < len(args):
+            ctx = args[i + 1]
+        elif a.startswith("--max-context="):
+            ctx = a.split("=", 1)[1]
+    print(f"{tag}\t{cfg['model_name']}\t{ctx}")
+PY
+}
+
+# /health answers without auth as soon as the process is up — including while
+# the engine is still mapping the pack, when /v1/models has no id to report yet.
+live_ready() { curl -sf -m 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; }
+
+if [ -z "$STRATA_MODEL" ]; then
+    table=$(config_table)
+    if [ "$(printf '%s\n' "$table" | grep -c .)" -gt 1 ]; then
+        LIVE=$(live_model)
+        # The tag whose model id the port reports: "" when nothing is live, or
+        # when the id belongs to no config (a server started outside these
+        # scripts, which is a mismatch step 2 will have to settle anyway).
+        live_tag=$(printf '%s\n' "$table" | awk -F'\t' -v id="$LIVE" 'id != "" && $2 == id {print $1}' | head -n 1)
+        # Two configs with the same model id cannot be told apart by a probe:
+        # the id is what /v1/models reports, and it is one per server.
+        dupes=$(printf '%s\n' "$table" | cut -f2 | sort | uniq -d | tr '\n' ' ')
+        [ -n "$dupes" ] && echo "strata-up: warning: several configs report the same model id ($dupes) — a probe cannot tell them apart" >&2
+        if [ ! -t 0 ]; then
+            if [ -z "$live_tag" ] && live_ready; then
+                # Up but still loading: strata-ctl up would wait for it, and a
+                # scout or a script means "use what is here" — so wait too
+                # instead of declaring there is nothing on the port.
+                printf 'strata-up: :%s is up but not serving a model id yet' "$PORT"
+                waited=0
+                while [ "$waited" -lt "${STRATA_UP_WAIT:-180}" ]; do
+                    printf '.'; sleep 5; waited=$((waited + 5))
+                    LIVE=$(live_model)
+                    live_tag=$(printf '%s\n' "$table" | awk -F'\t' -v id="$LIVE" 'id != "" && $2 == id {print $1}' | head -n 1)
+                    [ -n "$live_tag" ] && break
+                done
+                echo
+            fi
+            if [ -z "$live_tag" ]; then
+                if live_ready; then why=":$PORT is up but still serves no model id (a load in progress? try again, or name one)"
+                elif [ -n "$LIVE" ]; then why=":$PORT serves '$LIVE', which no run config names"
+                else why=":$PORT answers nothing"; fi
+                die "$why; set STRATA_MODEL=<tag> to one of:
+$(printf '%s\n' "$table" | cut -f1 | sed 's/^/  /')"
+            fi
+            STRATA_MODEL="$live_tag"
+            echo "strata-up: :$PORT serves $LIVE — launching its config (STRATA_MODEL=$live_tag)"
+        else
+            echo "strata-up: which model for port $PORT?"
+            printf '%s\n' "$table" | awk -F'\t' -v live="$live_tag" -v port="$PORT" '
+                { n++
+                  printf "  %d) %-26s %s  ctx %s", n, $1, $2, ($3 == "" ? "?" : $3)
+                  if ($1 == live) printf "   <- live on :%s", port
+                  printf "\n" }'
+            default=$(printf '%s\n' "$table" | awk -F'\t' -v id="$LIVE" 'BEGIN{n=0} {n++; if (id != "" && $2 == id) print n}' | head -n 1)
+            [ -n "$default" ] || default=1
+            printf 'strata-up: choice [%s], or paste a config tag: ' "$default"
+            # An EOF is not a choice: taking the default here would launch a
+            # model nobody picked the moment stdin closes.
+            read -r pick || { echo; die "no choice made (stdin ended)"; }
+            pick=$(printf '%s' "${pick:-}" | tr -d '[:space:]')
+            case "$pick" in
+                ''         ) STRATA_MODEL=$(printf '%s\n' "$table" | sed -n "${default}p" | cut -f1) ;;
+                *[!0-9]*)   STRATA_MODEL="$pick" ;;
+                *)          STRATA_MODEL=$(printf '%s\n' "$table" | sed -n "${pick}p" | cut -f1) ;;
+            esac
+            [ -n "$STRATA_MODEL" ] \
+                || die "no such choice: '${pick}' (a number from the list, or a config tag)"
+            printf '%s\n' "$table" | cut -f1 | grep -qFxs -- "$STRATA_MODEL" \
+                || die "no config strata-$STRATA_MODEL.json in $STRATA_HOME"
+            if [ -n "$LIVE" ] && [ "$STRATA_MODEL" != "$live_tag" ]; then
+                echo "strata-up: :$PORT serves $LIVE; switching to $STRATA_MODEL restarts the engine (a cold load takes minutes)"
+            fi
+        fi
+        export STRATA_MODEL
+    fi
+fi
+
+# STRATA_UP_DRY=1 stops at the choice: the menu and the adoption rule are the
+# part worth rehearsing, and they should be testable without touching a live
+# server or models.json. Nothing is written and no server is started.
+if [ -n "${STRATA_UP_DRY:-}" ]; then
+    echo "strata-up: STRATA_UP_DRY=1 — chose '${STRATA_MODEL:-the single config in $STRATA_HOME}', stopped before step 0b"
+    exit 0
+fi
+
+# --- 0b. Resolve the run config: tag, model id, vision ---------------------
 # One python pass (same rules as strata-ctl): $STRATA_MODEL wins, else the
 # single strata-*.json config in $STRATA_HOME (shared-settings/.bak files
 # are not configs). Prints: config base name, model_name, vision (0/1).
@@ -140,8 +286,6 @@ if [ -z "$STRATA_MODEL" ]; then
 fi
 export STRATA_MODEL
 
-STRATA_KEY=$("$STRATA_CTL_DIR/strata-ctl" key "$PORT") || die "failed to read strata api key"
-
 # --- 1. Make the server ready on $PORT ------------------------------------
 # Before models.json, because strata-ctl up is what validates CTX and writes
 # it into the run config: pi must not be handed a contextWindow the config
@@ -158,15 +302,7 @@ CTX_CFG=$(read_cfg_flag --max-context)
 # about to get, and a restart that fails afterwards would leave the port dead
 # with a models.json advertising the context that killed it.
 
-# The id the server reports in /v1/models ("" while it is still loading).
-live_model() {
-    curl -sf -m 5 -H "Authorization: Bearer $STRATA_KEY" \
-        "http://127.0.0.1:$PORT/v1/models" 2>/dev/null \
-        | python3 -c '
-import json, sys
-data = json.load(sys.stdin).get("data") or []
-print(data[0]["id"] if data and isinstance(data[0], dict) and isinstance(data[0].get("id"), str) else "")' 2>/dev/null
-}
+# (live_model is defined with the choice in step 0a, which probes it first.)
 # The context the engine actually serves, from /metrics (the same number
 # strata-ctl status compares). A null or a 0 is "not reported yet", not a
 # context: printing it would ask for a restart that changes nothing.
@@ -269,6 +405,8 @@ else
 fi
 
 # --- 3. Write the Strata provider into models.json -------------------------
+# The provider is the one already pointing at this port (or a new entry), and it
+# ends up with exactly one model: step 0a's. Nothing else is ever listed.
 # No samplingParams: sampling truth lives on the server (shared-settings.json,
 # applied by strata-ctl up from the same env vars). If a per-client override
 # is ever wanted, write samplingParams here — the scout's carry-over sends it.
@@ -279,6 +417,7 @@ from pathlib import Path
 
 path = Path(sys.argv[1]).expanduser().resolve()
 provider_name, model_id, port, api_key, vision, ctx = sys.argv[2:8]
+dropped = []
 
 path.parent.mkdir(parents=True, exist_ok=True)
 lock_fd = os.open(path.parent, os.O_RDONLY)
@@ -315,11 +454,18 @@ try:
             "models": [],
         }
         providers[key] = provider
-    model = next((m for m in provider["models"] if m.get("id") == model_id), None)
+    # One model per provider, on purpose: this array is pi's model list, and a
+    # second entry is a model the port cannot serve — a session that switches to
+    # it gets a dead id. The array is rebuilt around the model chosen in step
+    # 0a, keeping that entry's tuned fields and dropping its siblings.
+    entries = provider.get("models")
+    entries = entries if isinstance(entries, list) else []      # a hand-edited provider
+    model = next((m for m in entries if isinstance(m, dict) and m.get("id") == model_id), None)
+    dropped = [m for m in entries if not (isinstance(m, dict) and m.get("id") == model_id)]
     if model is None:
         model = {"id": model_id, "reasoning": True,
                  "input": ["text", "image"] if vision == "1" else ["text"]}
-        provider["models"].append(model)
+    provider["models"] = [model]
     # pi's own default contextWindow is 128000, and compaction is driven by it:
     # left unset on a 256k engine pi compacts at 128k, left too high on a 64k
     # one pi sends a prompt the server refuses. The number passed in is the one
@@ -346,6 +492,9 @@ try:
             os.unlink(tmp)
 finally:
     os.close(lock_fd)
+for gone in dropped:      # the whole entry, so a hand-tuned one is copy-paste back
+    print(f"note: '{key}' no longer lists {json.dumps(gone, sort_keys=True)}"
+          f" — one model per provider, and this launch chose {model_id}", file=sys.stderr)
 print(f"provider {key} -> {path}: {model_id} (key set, no samplingParams"
       + (f", contextWindow {ctx})" if ctx.isdigit() else ")"))
 PYEOF

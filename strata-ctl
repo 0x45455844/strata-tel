@@ -60,7 +60,8 @@
 #   CTX              the context the engine serves: 65536 | 128k | 256k | 1m.
 #                    Written to --max-context. Unset = leave the config alone.
 #                    Past the model's trained length the stock rope angles are
-#                    out of spec, so CTX also adds rope scaling (ROPE_SCALING).
+#                    out of spec, so CTX also adds rope scaling (ROPE_SCALING)
+#                    — which the Metal engine does not apply. See ROPE_SCALE.
 #   TRAINED_CTX      the model's trained context, default 262144 (Qwen3-Next
 #                    family). Only needed for a pack trained longer/shorter:
 #                    past that length it is written as --yarn-orig-ctx too, so
@@ -75,6 +76,19 @@
 #                    0.01. A rope arg already in the config that is not a type
 #                    or not a positive number is refused on every up, because
 #                    the engine either dies on it or silently reads it as 0.
+#
+#                    METAL CAVEAT (engine 0.1.45-metal): both args are written
+#                    and logged and NEVER applied. generate.cpp hands the
+#                    resolved config to rope_scaling_set(), whose only reader
+#                    is build_rope_table(); the Metal decode window builds its
+#                    own cos/sin table from the raw frequency base instead
+#                    (metal/src/engine/window.cpp:489) and the hook that would
+#                    install a scaled one is an empty stub
+#                    (metal/src/engine/setup_host.cpp:152). So on a Mac a CTX
+#                    past TRAINED_CTX runs the trained angles as raw
+#                    extrapolation, while the engine's own start line still
+#                    says "rope scaling yarn, factor 2". up and status say so
+#                    out loud; the fix is upstream, not here.
 #   CONV_CACHE_MIB   N — host RAM (MiB) parked conversations may occupy
 #                    (--conversation-cache-mib). 0 = off, the engine default;
 #                    the other CONV_CACHE_* knobs only apply while it is on.
@@ -326,6 +340,32 @@ for i, a in enumerate(args):
     elif a.startswith(flag + "="):
         val = a[len(flag) + 1:]
 print(val)' "$STRATA_HOME/$1" 2>/dev/null
+}
+
+# One top-level key out of the run config (backend, model_name, port ...), as
+# opposed to the engine args config_flag reads. Empty when the key is absent.
+config_key() {
+    KEY="$2" python3 -c 'import json, os, sys
+print(json.load(open(sys.argv[1])).get(os.environ["KEY"]) or "")' "$STRATA_HOME/$1" 2>/dev/null
+}
+
+# Is a token count past a trained length? Prints 1 or 0. Both sides go through
+# the same suffix rules as CTX/TRAINED_CTX (parse_len below), because status
+# asks with whatever the user exported and the config holds a plain integer.
+ctx_past() {
+    WANT="${1:-}" TRAINED="${2:-262144}" python3 -c 'import os, re
+
+
+def n(s):
+    s = str(s).strip().lower().replace("_", "").replace(",", "").replace(" ", "")
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)(k|m|kib|mib)?", s)
+    if not m:
+        return 0
+    v = float(m.group(1)) * {"k": 1024, "kib": 1024, "m": 1048576, "mib": 1048576}.get(m.group(2) or "", 1)
+    return int(v) // 1024 * 1024 if m.group(2) else int(v)
+
+
+print(1 if n(os.environ["WANT"]) > n(os.environ["TRAINED"]) else 0)' 2>/dev/null
 }
 
 # Write CTX / ROPE_* / CONV_CACHE_* into the run config's args, printing one
@@ -628,6 +668,22 @@ if changes:
         if tok:
             print(f"  config: K/V at {tok} tokens is ~{tok / 1024 * 41.1 / 1024:.1f} GiB "
                   f"(fp16, ~41 MiB per 1024 tokens measured), allocated at start")
+
+# A STANDING WARNING, not one for the write alone: the config can already be
+# sitting past its trained length from a run before this one. The Metal engine
+# takes the scaling, prints a line about it, and reads its own unscaled table
+# (the METAL CAVEAT at the top has the file:line), so the only place this
+# becomes visible is here — the engine's own start output claims the opposite.
+backend = str(cfg.get("backend") or "")
+if not backend and "metal" in str(cfg.get("exe") or ""):
+    backend = "metal"
+try:
+    served = int(peek("--max-context"))
+except (TypeError, ValueError):
+    served = 0
+if backend == "metal" and peek("--rope-scaling") not in (None, "none") and served > trained:
+    print(f"  config: NOTE the Metal engine ignores rope scaling: {served} tokens against a\n"
+          f"          trained {trained} means raw angles — long-range recall falls off, not just speed")
 PYEOF
 }
 
@@ -932,7 +988,22 @@ print(", ".join(key + "=" + str(settings[key]) for key in sorted(settings)))' "$
         rope=$(config_flag "$cfg" --rope-scaling 2>/dev/null)
         rope_scale=$(config_flag "$cfg" --rope-scale 2>/dev/null)
         if [ -n "$rope" ] && [ "$rope" != "none" ]; then
-            echo "rope   $rope${rope_scale:+ x$rope_scale} (CTX past the trained length: buys length, not accuracy)"
+            # Three readings, and the first is the trap: on Metal the engine
+            # parses and announces the scaling but reads an unscaled table of
+            # its own, so past the trained length the window is extended with
+            # no correction at all (METAL CAVEAT, top of this file).
+            rope_trained="${TRAINED_CTX:-262144}"
+            if [ -z "${want:-}" ]; then
+                echo "rope   $rope${rope_scale:+ x$rope_scale} (the config sets no --max-context to compare with the trained $rope_trained)"
+            elif [ "$(ctx_past "$want" "$rope_trained")" = 1 ]; then
+                if [ "$(config_key "$cfg" backend)" = "metal" ]; then
+                    echo "rope   $rope${rope_scale:+ x$rope_scale} — IGNORED by the Metal engine: $want tokens against a trained $rope_trained, so the window runs on raw angles"
+                else
+                    echo "rope   $rope${rope_scale:+ x$rope_scale} (CTX past the trained length: buys length, not accuracy)"
+                fi
+            else
+                echo "rope   $rope${rope_scale:+ x$rope_scale} (inside the trained $rope_trained: no position needs the extension)"
+            fi
         fi
         # Parked conversations (host RAM): what the run config asks the engine
         # to keep so an alternating session does not re-read its whole prompt.
