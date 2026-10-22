@@ -5,9 +5,10 @@ Polls /metrics and renders a compact dashboard:
   - the live state line: prompt-read progress, decode rate, queue
   - engine facts: model, effective context, images
   - hardware (Apple): Metal working-set budget vs GPU memory in use,
-    system RAM, disk read MB/s (the streaming tell: ~0 when the pack is
-    resident, sustained hundreds of MB/s when a big pack streams from the
-    SSD). No GPU temp/power — those need root on macOS.
+    system RAM, disk read MB/s — the engine's own processes, not the machine's
+    (the streaming tell: ~0 when the pack is resident, sustained hundreds of
+    MB/s when a big pack streams from the SSD). No GPU temp/power — those need
+    root on macOS.
   - the last request's prompt/decode rates and draft acceptance
   - the conversation cache (reused prefix)
   - a cold line while a request is running but the pack is streaming from the
@@ -196,7 +197,7 @@ def render(m: dict) -> str:
     disk = f"read {num(hw.get('disk_read_mb'), '{:.1f}')} MB/s"
     if isinstance(hw.get("disk_write_mb"), (int, float)):
         disk += f"  write {hw['disk_write_mb']:.1f} MB/s"
-    out.append(line("disk", disk, "~0 resident · sustained high = streaming from the SSD"))
+    out.append(line("disk", disk, "engine procs only · ~0 resident · sustained high = streaming from the SSD"))
 
     # --- cold watchdog ---------------------------------------------------------
     # Resident, the engine reads the mmap'd pack from RAM: ~0 MB/s and 60-90
