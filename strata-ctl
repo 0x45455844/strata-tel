@@ -22,6 +22,10 @@
 #   strata-ctl key     [PORT]   print the server API key (generates it if
 #                               missing); stored at
 #                               ~/Library/Application Support/Strata/api-keys/
+#   strata-ctl key --show [PORT]  print the key WITHOUT generating it: exits 1
+#                               when nothing is configured. This is the form a
+#                               client resolves its secret through (pi's
+#                               models.json apiKey: "!strata-ctl key --show …")
 #
 # PORT defaults to $STRATA_PORT, then 8080 (strata-up and strata-tel read
 # $PORT, default 8080 — the same split as the splash trio).
@@ -154,6 +158,17 @@ cmd=${1:-status}
 case "$cmd" in
     -h|--help|help) usage ;;
 esac
+
+# `strata-ctl key --show [PORT]` — the client form, which never generates. The
+# flag is peeled here, before the PORT parse, and not in do_key: this script
+# reads its PORT globally, so with `--show` left in $1 it BECAME the port and the
+# generating form created a key file named `--show` (measured, the first time this
+# branch was tested — which is exactly why `--show` must never reach api_key_for).
+KEY_SHOW=""
+if [ "$cmd" = key ] && [ "${1:-}" = "--show" ]; then
+    KEY_SHOW=1
+    shift
+fi
 
 [ $# -le 1 ] || { echo "strata-ctl: $cmd takes at most a PORT" >&2; exit 1; }
 [ $# -eq 1 ] && PORT=$1
@@ -1090,8 +1105,29 @@ do_logs() {
 }
 
 do_key() {
-    [ $# -le 1 ] || { echo "strata-ctl: key takes at most a PORT" >&2; exit 1; }
-    [ $# -eq 1 ] && PORT=$1
+    # Two jobs, deliberately split — the rule splash-ctl applies. `key` generates,
+    # because `up` needs a key to exist before it can hand the server one.
+    # `key --show` never writes: a client that resolves its secret on every launch
+    # (pi runs the models.json apiKey command each time it authenticates) would
+    # otherwise MINT a key the server was never given, and every request would 401
+    # with what looks like a wrong password instead of an honest "nothing
+    # configured here".
+    if [ -n "$KEY_SHOW" ]; then
+        # $STRATA_API_KEY first, exactly as api_key_for reads it: a server
+        # launched with that variable runs with it and ignores the file, so a
+        # client that read the file there would be confidently wrong.
+        if [ -n "${STRATA_API_KEY:-}" ]; then
+            printf '%s\n' "$STRATA_API_KEY"
+            return 0
+        fi
+        file="$KEY_DIR/$PORT"
+        if [ ! -s "$file" ]; then
+            echo "strata-ctl: no key configured for :$PORT ($file); start the server with strata-ctl up" >&2
+            exit 1
+        fi
+        cat "$file"
+        return 0
+    fi
     api_key_for
 }
 

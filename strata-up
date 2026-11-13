@@ -42,9 +42,12 @@
 #   CONV_CACHE_MIN_TOKENS / CONV_CACHE_PARK_GAIN
 #                    parked-conversation cache in host RAM — see strata-ctl help
 #
-# API key: the server always runs with its per-port key (strata-ctl key,
-# stored under ~/Library/Application Support/Strata/api-keys/); strata-up
-# writes that key into models.json so pi/scout authenticate against it.
+# API key: the server always runs with its per-port key (strata-ctl key, stored
+# under ~/Library/Application Support/Strata/api-keys/). That file is the store;
+# models.json holds a REFERENCE to it — `!$HOME/.local/bin/strata-ctl key --show
+# <port>`, resolved by pi on every request — so there is one secret and no copy
+# that can go stale. `key --show` never generates: a client that resolves its
+# secret on every launch must not mint a key the server was never handed.
 #
 # One provider, one model, no swap mid-session: the model is chosen once, here,
 # and the provider in models.json ends up holding exactly that one model, so pi
@@ -89,6 +92,21 @@ MODELS_JSON="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/models.json"
 # the model is picked: "which model?" is answered from the live server when
 # nobody is watching, and that probe is authenticated.
 STRATA_KEY=$("$STRATA_CTL_DIR/strata-ctl" key "$PORT") || die "failed to read strata api key"
+
+# What goes into models.json is the REFERENCE, not the copy above. The copy is
+# still needed here — the probes below are authenticated, and they run before pi
+# is in the picture — but a literal in that file is a second secret that goes
+# stale on the next rotation, and a stale key reads as a wrong password rather
+# than as a missing one. The `$HOME` here is left unexpanded on purpose: pi hands
+# a `!command` value to a shell verbatim (`execSync`), and the SHELL expands it —
+# pi's own interpolation is for template values, never a command body. Either way
+# the string is the same on every box, which is what makes models.json safe to track.
+if [ -x "$HOME/.local/bin/strata-ctl" ]; then
+    KEY_REFERENCE='!$HOME/.local/bin/strata-ctl key --show '"$PORT"
+else
+    # No symlink farm on this box: name the clone this script was run from.
+    KEY_REFERENCE="!$STRATA_CTL_DIR/strata-ctl key --show $PORT"
+fi
 
 # The id the server reports in /v1/models ("" while it is still loading, or is
 # not up at all — silence, not a refusal).
@@ -410,13 +428,13 @@ fi
 # No samplingParams: sampling truth lives on the server (shared-settings.json,
 # applied by strata-ctl up from the same env vars). If a per-client override
 # is ever wanted, write samplingParams here — the scout's carry-over sends it.
-python3 - "$MODELS_JSON" "$PI_PROVIDER_NAME" "$MODEL_ID" "$PORT" "$STRATA_KEY" "$VISION" "$CTX_PI" <<'PYEOF' || die "failed to update models.json"
+python3 - "$MODELS_JSON" "$PI_PROVIDER_NAME" "$MODEL_ID" "$PORT" "$KEY_REFERENCE" "$VISION" "$CTX_PI" <<'PYEOF' || die "failed to update models.json"
 import fcntl, json, os, stat, sys, tempfile
 from contextlib import suppress
 from pathlib import Path
 
 path = Path(sys.argv[1]).expanduser().resolve()
-provider_name, model_id, port, api_key, vision, ctx = sys.argv[2:8]
+provider_name, model_id, port, key_reference, vision, ctx = sys.argv[2:8]
 dropped = []
 
 path.parent.mkdir(parents=True, exist_ok=True)
@@ -433,7 +451,7 @@ try:
     )
     if match is not None:
         key, provider = match
-        provider["apiKey"] = api_key
+        provider["apiKey"] = key_reference
         if key != provider_name:
             print(f"note: adopting the existing provider '{key}' on :{port} for the model; "
                   f"'pi --provider {provider_name}' resolves through the scout's live registration",
@@ -450,7 +468,7 @@ try:
         provider = {
             "baseUrl": f"http://127.0.0.1:{port}/v1",
             "api": "openai-completions",
-            "apiKey": api_key,
+            "apiKey": key_reference,
             "models": [],
         }
         providers[key] = provider
