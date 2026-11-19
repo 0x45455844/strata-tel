@@ -16,10 +16,16 @@
 #   strata-update.sh                        catch up to the default ref ($TARGET)
 #   strata-update.sh --ref catchup/0.2.16   an explicit ref (branch, tag, sha)
 #   strata-update.sh --dry-run              print the plan, change nothing
-#   strata-update.sh --force                stop a running server/engine first
+#   strata-update.sh --force                stop a running server/engine first, and
+#                                           accept a target at or behind the live tree
 #   strata-update.sh --no-up                stop after the build; you start it yourself
 #   strata-update.sh --rollback [REF]       go back to REF (default: the newest
 #                                           pre-* tag this script made) and serve
+#
+# The default target is `next`, the fork's own baseline. A finished catch-up moves `next`
+# up to the merged branch it just cut over to, so the default keeps meaning "the newest
+# tree we run"; a target at or behind what is checked out is refused, because that is
+# --rollback's job and it says so.
 #
 # Nothing secret is in here: the API key belongs to `strata-ctl key`, and the server is
 # started by `strata-ctl up`, which already knows the config, the port and the sampling
@@ -105,6 +111,17 @@ log "Preflight"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || {
     echo "tracked files are modified here; commit or stash them first:"; git status --porcelain --untracked-files=no; exit 1; }
 git rev-parse --verify -q "$TARGET^{commit}" >/dev/null || { echo "no such ref: $TARGET (git branch -a; git tag)"; exit 1; }
+# A stale default must not move the install backwards. When the target is an ancestor of
+# what is checked out it IS this tree, or an older one, and the checkout below would
+# rebuild the older engine and re-serve it as an upgrade.
+if [ "$RUN_MODE" = update ] && git merge-base --is-ancestor "$TARGET" HEAD 2>/dev/null; then
+    echo "$TARGET is at or behind the checked-out tree ($(git rev-parse --short HEAD)): this would move backwards."
+    newer=$(git for-each-ref --sort=-committerdate --format='%(refname:short)' refs/heads/catchup/ | head -1)
+    [ -n "$newer" ] && echo "  newest catch-up branch here: $newer"
+    echo "  to go back on purpose: strata-update.sh --rollback $TARGET"
+    [ "$FORCE" = 1 ] || exit 1
+    echo "  continuing anyway (--force)"
+fi
 if [ "$DRY" != 1 ] && [ -n "$(live)" ]; then
     echo "A Strata server or engine is running (pids: $(live | tr '\n' ' '))."
     echo "That is the engine this session talks to. Quit pi and run 'strata-ctl stop $PORT' first,"
@@ -159,6 +176,23 @@ fi
 # 0.2.16 moved the Terminal into terminal/: the server, the venv and the run configs
 # all live there now, and the engine's sources moved to engine/. Asked of the ref, not
 # of the working tree, so --dry-run describes the tree it would move to.
+# The merged branch becomes the baseline: `next` is where the next catch-up worktree is
+# seeded from, so leave it on the tree that is now live. Fast-forward only, and only for a
+# catchup/* branch - a sha or tag checkout moves nothing.
+case "$TARGET" in
+    catchup/*)
+        if git merge-base --is-ancestor next "$TARGET" 2>/dev/null; then
+            if [ "$DRY" = 1 ] || git branch -f next "$TARGET" 2>/dev/null; then
+                echo "  + git branch -f next $TARGET"
+                echo "  next now points at $TARGET: the next catch-up seeds from this tree"
+            else
+                echo "  next is held by another worktree; move it by hand: git branch -f next $TARGET"
+            fi
+        else
+            echo "  next has diverged from $TARGET; left alone (fast-forward only here)"
+        fi ;;
+esac
+
 NEW_LAYOUT=0
 git cat-file -e "$TARGET:terminal/serve/server.py" 2>/dev/null && NEW_LAYOUT=1
 INSTALL_DIR=$( [ "$NEW_LAYOUT" = 1 ] && echo "$REPO/terminal" || echo "$REPO" )

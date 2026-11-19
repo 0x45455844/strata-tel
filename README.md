@@ -1,5 +1,5 @@
 <!-- budget: ≤ 300 lines / 20 KB — read whole by whoever sets up or catches up a Mac.
-     At 292 / 18.3 KB → ok. Check: ~/.pi/scripts/doc-budget -->
+     At 294 / 18.4 KB → ok. Check: ~/.pi/scripts/doc-budget -->
 
 # strata-tel
 
@@ -220,7 +220,9 @@ engine that answers this session is the one being replaced:
    `strata-update.sh --ref catchup/<ver>`. It tags the tree it leaves, builds
    `terminal/.venv` and both engines, moves the run configs into `terminal/`
    with their internal paths re-written, smokes `--version` against the version
-   `engine/CMakeLists.txt` declares, and starts the server.
+   `engine/CMakeLists.txt` declares, and starts the server. It leaves `next` on
+   the merged branch, so the next catch-up seeds from the tree you now run, and
+   it refuses a target at or behind the live tree (`--rollback` is the way back).
 
 The old tree's `.venv` and `build-metal/` are left in place, so
 `strata-update.sh --rollback` is a checkout and a start, not a rebuild.

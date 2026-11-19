@@ -1042,12 +1042,19 @@ print(", ".join(key + "=" + str(settings[key]) for key in sorted(settings)))' "$
         fi
         # Parked conversations (host RAM): what the run config asks the engine
         # to keep so an alternating session does not re-read its whole prompt.
-        # 0 is both "off in the config" and "off in the engine", so the two
-        # sides compare on the same scale.
+        # A flag the config does not set is not a configured 0: the engine brings
+        # its own default, so only a flag that IS set can disagree with the live
+        # number (an unset one compared against 0 reports a restart that would
+        # change nothing).
         park=$(config_flag "$cfg" --conversation-cache-mib 2>/dev/null)
-        park=${park:-0}
         live_park=$(live_metric conversation_cache_mib)
-        if [ -n "$live_park" ] && [ "$live_park" != "$park" ]; then
+        if [ -z "$park" ]; then
+            if [ -n "$live_park" ] && [ "$live_park" != "0" ]; then
+                echo "park   $live_park MiB, the engine's own default (the config sets none; CONV_CACHE_MIB=8192 to choose it)"
+            else
+                echo "park   off (CONV_CACHE_MIB=8192 parks conversations in host RAM)"
+            fi
+        elif [ -n "$live_park" ] && [ "$live_park" != "$park" ]; then
             echo "park   $park MiB configured, engine runs $live_park — restart to apply (CTX/CONV_CACHE_* strata-ctl up)"
         elif [ "$park" != "0" ]; then
             slots=$(config_flag "$cfg" --conversation-cache-slots 2>/dev/null)
