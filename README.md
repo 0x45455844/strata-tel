@@ -1,3 +1,6 @@
+<!-- budget: ≤ 300 lines / 20 KB — read whole by whoever sets up or catches up a Mac.
+     At 292 / 18.3 KB → ok. Check: ~/.pi/scripts/doc-budget -->
+
 # strata-tel
 
 The Strata + pi toolchain for Apple silicon Macs: a local
@@ -182,15 +185,45 @@ per-request fields (which win over all). So:
 | --- | --- |
 | `~/Library/Logs/strata/serve-<port>.log` | server output |
 | `~/Library/Logs/strata/serve-<port>.pid` | pid, written by `up`, removed by `stop` |
+| `~/Library/Logs/strata/build-<ts>.log` | `strata-update.sh`'s engine + encoder compile log |
 | `~/Library/Application Support/Strata/api-keys/<port>` | per-port API key (generated once, `strata-ctl key`) |
 | `~/.pi/agent/models.json` | the `Strata` provider entry + API key, maintained by `strata-up` (first edit keeps a `.bak`) |
-| `~/.tools/strata/` | the Strata install (engine, venv, model files, `strata-<tag>.json`, `run-<tag>.sh`, `strata-<tag>.shared-settings.json`) |
+| `~/.tools/strata/` | the Strata install. Since Strata 0.2.16 the **Terminal** lives in `terminal/` (its `.venv`, `serve/`, and the `strata-<tag>.json` / `strata-<tag>.shared-settings.json` files) and the **engine's sources and build folders** in `engine/` (`engine/build-metal/strata`, `engine/build-vision/bin/strata-vision`). Before 0.2.16 all of it sat at the root; `strata-ctl install-dir` answers which. |
 | `~/Weights/strata/` | the first model's data folder (packs, repacks, MTP, GGUF shards) |
 | `~/Weights/strata-<other>/` | a second model's data folder, with `SOURCE` (where its files came from) and `STATUS`/`PULLED_OK` while it is being pulled |
+
+Nothing of ours lives in `~/Tmp`: logs go beside the serve log in
+`~/Library/Logs/strata`, the key in `~/Library/Application Support/Strata`, and
+the scripts in this repo (linked, not copied). The old update flow kept a
+hand-built command file holding the API key in `~/Tmp`; `strata-ctl up` is the
+launcher and `strata-ctl key` owns the secret, so there is nothing to capture.
 
 `status`/`stop` do not trust the pid file alone: the port listener is the
 ground truth, so an orphaned server from a crashed terminal is still
 manageable.
+
+## Catching up with upstream
+
+Upstream (`Niko1221/Strata`) moves daily; our fork is `0x45455844/strata` and
+our patches are exactly `git log upstream/main..next` (the engine disk I/O
+telemetry, the fork notes, two `.gitignore` locks). Two steps, because the
+engine that answers this session is the one being replaced:
+
+1. **Merge, while the engine runs** — in a throwaway worktree, so the live tree
+   is never touched: `git worktree add -b catchup/<ver> ~/.tools/strata-catchup
+   next`, `git merge upstream/main`, resolve, run the tests, commit. Expect the
+   tree to move under you (0.2.16 moved `serve/` to `terminal/serve/` and the
+   engine to `engine/`), which shows up as modify/delete conflicts on our
+   patched files: re-apply the patch at the new path, or drop it if upstream
+   deleted the file for good.
+2. **Cut over, with nothing running** — `strata-ctl stop`, quit pi, then
+   `strata-update.sh --ref catchup/<ver>`. It tags the tree it leaves, builds
+   `terminal/.venv` and both engines, moves the run configs into `terminal/`
+   with their internal paths re-written, smokes `--version` against the version
+   `engine/CMakeLists.txt` declares, and starts the server.
+
+The old tree's `.venv` and `build-metal/` are left in place, so
+`strata-update.sh --rollback` is a checkout and a start, not a rebuild.
 
 ## Gotchas
 
@@ -243,10 +276,17 @@ manageable.
 
 - `setup.sh` — one-shot install / update (scripts, optional engine install)
   for a fresh Mac
-- `strata-ctl` — server control: up / status / stop / restart / logs / key
+- `strata-ctl` — server control: up / status / stop / restart / logs / key /
+  `install-dir` (where the server runs from and the configs live)
 - `strata-up` — the everyday launcher: models.json + server + `exec pi`
 - `strata-tel` — live /metrics dashboard (Apple hardware, conversation
   cache, sparklines)
+- `strata-build` — compile the Metal engine and the image encoder through
+  upstream's own Mac builder (`engine/metal/setup_mac.py`), skipping either
+  whose `BUILD.json` stamp already matches the source
+- `strata-update.sh` — the cutover: check out a newer ref, build the venv and
+  the engines, move and re-path the run configs, smoke the binaries, serve
+  again (`--dry-run` prints the plan, `--rollback` goes back)
 - `strata-prune` — drop the files setup downloaded and the engine never
   opens (the repacked shards, the draft's BF16 tensors). Dry run unless
   `--yes`; writes `models/RESTORE.md` with the pinned URLs and hashes.
