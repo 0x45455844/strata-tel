@@ -49,7 +49,7 @@
 #                 file (strata-ctl key), so the key is always knowable
 #
 # Sampling (server-side is the source of truth): up applies these env vars to
-# $STRATA_HOME/strata-<tag>.shared-settings.json BEFORE start, only the ones
+# the install dir's strata-<tag>.shared-settings.json BEFORE start, only the ones
 # that are set and differ (idempotent; the server persists POST /settings to
 # the same file, so both paths agree):
 #   TEMPERATURE    e.g. 1.0

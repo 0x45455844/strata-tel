@@ -228,7 +228,7 @@ $(printf '%s\n' "$table" | cut -f1 | sed 's/^/  /')"
             [ -n "$STRATA_MODEL" ] \
                 || die "no such choice: '${pick}' (a number from the list, or a config tag)"
             printf '%s\n' "$table" | cut -f1 | grep -qFxs -- "$STRATA_MODEL" \
-                || die "no config strata-$STRATA_MODEL.json in $STRATA_HOME"
+                || die "no config strata-$STRATA_MODEL.json in $INSTALL_DIR"
             if [ -n "$LIVE" ] && [ "$STRATA_MODEL" != "$live_tag" ]; then
                 echo "strata-up: :$PORT serves $LIVE; switching to $STRATA_MODEL restarts the engine (a cold load takes minutes)"
             fi
@@ -241,18 +241,18 @@ fi
 # part worth rehearsing, and they should be testable without touching a live
 # server or models.json. Nothing is written and no server is started.
 if [ -n "${STRATA_UP_DRY:-}" ]; then
-    echo "strata-up: STRATA_UP_DRY=1 — chose '${STRATA_MODEL:-the single config in $STRATA_HOME}', stopped before step 0b"
+    echo "strata-up: STRATA_UP_DRY=1 — chose '${STRATA_MODEL:-the single config in $INSTALL_DIR}', stopped before step 0b"
     exit 0
 fi
 
 # --- 0b. Resolve the run config: tag, model id, vision ---------------------
 # One python pass (same rules as strata-ctl): $STRATA_MODEL wins, else the
-# single strata-*.json config in $STRATA_HOME (shared-settings/.bak files
+# single strata-*.json config in $INSTALL_DIR (shared-settings/.bak files
 # are not configs). Prints: config base name, model_name, vision (0/1).
-resolved=$(STRATA_HOME="$STRATA_HOME" STRATA_MODEL="$STRATA_MODEL" python3 - <<'PYEOF' || die "no usable run config (see the error above)"
+resolved=$(STRATA_INSTALL_DIR="$INSTALL_DIR" STRATA_MODEL="$STRATA_MODEL" python3 - <<'PYEOF' || die "no usable run config (see the error above)"
 import glob, json, os, sys
 
-home, model = os.environ["STRATA_HOME"], os.environ.get("STRATA_MODEL", "")
+home, model = os.environ["STRATA_INSTALL_DIR"], os.environ.get("STRATA_MODEL", "")
 def die(msg):
     print(f"strata-up: {msg}", file=sys.stderr)
     raise SystemExit(1)
@@ -289,9 +289,9 @@ VISION=$(printf '%s\n' "$resolved" | sed -n 3p)
 
 # Read one engine flag out of the resolved run config ("" when absent).
 read_cfg_flag() {
-    STRATA_HOME="$STRATA_HOME" STRATA_MODEL="$STRATA_MODEL" FLAG="$1" python3 -c '
+    STRATA_INSTALL_DIR="$INSTALL_DIR" STRATA_MODEL="$STRATA_MODEL" FLAG="$1" python3 -c '
 import json, os
-home, model, flag = os.environ["STRATA_HOME"], os.environ["STRATA_MODEL"], os.environ["FLAG"]
+home, model, flag = os.environ["STRATA_INSTALL_DIR"], os.environ["STRATA_MODEL"], os.environ["FLAG"]
 try:
     args = [str(a) for a in json.load(open(os.path.join(home, f"strata-{model}.json")))["args"]]
 except (OSError, ValueError, KeyError):
