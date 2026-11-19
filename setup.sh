@@ -52,7 +52,7 @@ echo "==> box: $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, macOS $(sw_v
 
 SRC_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 DEST_DIR="$HOME/.local/bin"
-for script in strata-ctl strata-up strata-tel strata-prune; do
+for script in strata-ctl strata-up strata-tel strata-prune strata-build; do
     [ -f "$SRC_DIR/$script" ] || die "missing $script next to setup.sh"
 done
 
@@ -61,11 +61,11 @@ done
 # committing a script here changes what PATH runs, and an install can never
 # fall behind the repo it came from.
 mkdir -p "$DEST_DIR"
-for script in strata-ctl strata-up strata-tel strata-prune; do
+for script in strata-ctl strata-up strata-tel strata-prune strata-build; do
     chmod +x "$SRC_DIR/$script"
     ln -sfn "$SRC_DIR/$script" "$DEST_DIR/$script"
 done
-echo "==> linked strata-ctl / strata-up / strata-tel / strata-prune -> $DEST_DIR"
+echo "==> linked strata-ctl / strata-up / strata-tel / strata-prune / strata-build -> $DEST_DIR"
 case ":$PATH:" in
     *":$DEST_DIR:"*) ;;
     *) echo "    note: add $DEST_DIR to PATH if it is not there yet" ;;

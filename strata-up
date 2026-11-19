@@ -11,7 +11,10 @@
 #                    side by side)
 #   STRATA_HOME      the Strata install, default ~/.tools/strata
 #   STRATA_MODEL     the run config tag (strata-<tag>.json's stem minus
-#                    'strata-'). Unset with one config in $STRATA_HOME: that one.
+#                    'strata-'). The configs live in the install dir, which is
+#                    $STRATA_HOME/terminal since Strata 0.2.16 and $STRATA_HOME
+#                    before it (strata-ctl install-dir answers which).
+#                    Unset with one config there: that one.
 #                    Unset with two or more: asked on a terminal (the model the
 #                    port already serves is the default), and off a terminal the
 #                    live server's own model is adopted — a scout, a script or a
@@ -88,6 +91,13 @@ CTX=$(printf '%s' "$CTX" | tr -d '[:space:]')
 STRATA_CTL_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 MODELS_JSON="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/models.json"
 
+# The folder the server runs from and the run configs live in. Strata 0.2.16 moved
+# them into $STRATA_HOME/terminal; an older install has them at the root. Asked of
+# strata-ctl, which owns that rule, so the two scripts cannot disagree about where a
+# config is (a wrong guess here reads as "no strata-*.json config", not as a miss).
+INSTALL_DIR=$("$STRATA_CTL_DIR/strata-ctl" install-dir) \
+    || die "cannot resolve the install dir under $STRATA_HOME (strata-ctl install-dir failed)"
+
 # The per-port server key (strata-ctl generates it when missing). Read before
 # the model is picked: "which model?" is answered from the live server when
 # nobody is watching, and that probe is authenticated.
@@ -131,9 +141,9 @@ print(data[0]["id"] if data and isinstance(data[0], dict) and isinstance(data[0]
 # Every other strata-*.json gets a row even when it cannot be read, so this
 # table and step 0b always count the same set of configs.
 config_table() {
-    STRATA_HOME="$STRATA_HOME" python3 - <<'PY'
+    STRATA_INSTALL_DIR="$INSTALL_DIR" python3 - <<'PY'
 import glob, json, os
-for path in sorted(glob.glob(os.path.join(os.environ["STRATA_HOME"], "strata-*.json"))):
+for path in sorted(glob.glob(os.path.join(os.environ["STRATA_INSTALL_DIR"], "strata-*.json"))):
     if path.endswith(".shared-settings.json") or path.endswith(".bak"):
         continue
     tag = os.path.basename(path)[len("strata-"):-len(".json")]

@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""strata-build — compile the Metal engine and the image encoder in a Strata checkout.
+
+The builders are upstream's own: `engine/metal/setup_mac.py` (0.2.16; `metal/setup_mac.py`
+before it) has `build_engine` and `build_vision`, which resolve Apple's metal-cpp headers,
+take cmake and ninja from the venv, point the build at the vendored ggml, and write the
+`BUILD.json` stamps that make the next call a no-op. A hand-written cmake line is what
+missed `-DMETAL_CPP_DIR` and the vision `-DSTRATA_VISION_METAL=ON` before, so this script
+calls the functions rather than repeating a command nobody maintains.
+
+    strata-build                      build engine + encoder, skipping either whose
+                                      stamp already matches the source
+    strata-build --force              delete the build folders first (a CMakeCache made
+                                      in another folder is a lie cmake will not swallow)
+    strata-build --engine-only        one of the two
+    strata-build --vision-only
+    strata-build --jobs 8             ninja -j for the engine
+    strata-build --version            what is built here now, then exit
+    strata-build --root PATH          the checkout (default $STRATA_HOME, ~/.tools/strata)
+
+Run it with the checkout's own venv, because it imports the checkout's `setup` and
+`strata_control`:
+
+    ~/.tools/strata/terminal/.venv/bin/python ~/.local/bin/strata-build
+
+Engine 5-15 minutes from scratch, the encoder 1-3. Nothing here starts a server or
+touches a model file: the restart is `strata-ctl up`.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def checkout(root: str) -> Path:
+    p = Path(root).expanduser().resolve()
+    if not (p / ".git").exists():
+        raise SystemExit(f"strata-build: {p} is not a Strata checkout (no .git)")
+    return p
+
+
+def builder(p: Path):
+    """The Mac builder module, from either layout: engine/metal (0.2.16) or metal/ (before)."""
+    for rel in ("engine/metal/setup_mac.py", "metal/setup_mac.py"):
+        f = p / rel
+        if f.is_file():
+            spec = importlib.util.spec_from_file_location("strata_setup_mac", f)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = mod          # dataclasses/pickling of module-level classes want it registered
+            spec.loader.exec_module(mod)          # setup_mac puts engine/ and terminal/ on sys.path itself
+            return mod
+    raise SystemExit(f"strata-build: no setup_mac.py under {p} (engine/metal/ or metal/) — is this a Strata checkout?")
+
+
+def build_dirs(p: Path) -> list[Path]:
+    """Where the two engines get compiled: engine/build-* since 0.2.16, build-* before."""
+    if (p / "engine").is_dir():
+        return [p / "engine" / "build-metal", p / "engine" / "build-vision"]
+    return [p / "build-metal", p / "build-vision"]
+
+
+def exe_paths(p: Path) -> tuple[Path, Path]:
+    metal, vision = build_dirs(p)
+    return metal / "strata", vision / "bin" / "strata-vision"
+
+
+def stamp(p: Path) -> dict:
+    """What BUILD.json says the built engine was made from ({} when there is none)."""
+    metal, _ = build_dirs(p)
+    try:
+        return json.loads((metal / "BUILD.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def show_version(p: Path) -> int:
+    exe, vexe = exe_paths(p)
+    rc = 0
+    for e in (exe, vexe):
+        if not e.exists():
+            print(f"{e}: not built")
+            rc = 1
+            continue
+        out = subprocess.run([str(e), "--version"], capture_output=True, text=True)
+        line = (out.stdout or out.stderr).strip().splitlines()
+        print(f"{e.relative_to(p)}: {line[0] if line else '(no version output)'}")
+    meta = stamp(p)
+    if meta:
+        print(f"BUILD.json: version {meta.get('version')} backend {meta.get('backend')} "
+              f"source {str(meta.get('source'))[:12]}…")
+    return rc
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--root", default=os.environ.get("STRATA_HOME") or str(Path.home() / ".tools" / "strata"))
+    ap.add_argument("--force", action="store_true", help="delete the build folders before building")
+    ap.add_argument("--engine-only", action="store_true")
+    ap.add_argument("--vision-only", action="store_true")
+    ap.add_argument("--jobs", type=int, default=None)
+    ap.add_argument("--version", action="store_true", help="print what is built here and exit")
+    a = ap.parse_args(argv)
+
+    p = checkout(a.root)
+    if a.version:
+        return show_version(p)
+    if a.engine_only and a.vision_only:
+        raise SystemExit("strata-build: --engine-only and --vision-only together build nothing")
+
+    if a.force:
+        for d in build_dirs(p):
+            if d.exists():
+                print(f"removing {d}")
+                shutil.rmtree(d)
+
+    m = builder(p)
+    import setup as S                                    # noqa: E402  (the checkout's own setup.py, on sys.path now)
+    llama = S.llama_override()                           # None: ggml is the vendored third_party tree
+    if llama:
+        print(f"ggml override: {llama}")
+    if not a.vision_only:
+        m.build_engine(llama, jobs=a.jobs)
+    if not a.engine_only:
+        m.build_vision(llama)
+    print()
+    return show_version(p)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

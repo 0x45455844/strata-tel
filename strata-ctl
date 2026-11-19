@@ -26,17 +26,25 @@
 #                               when nothing is configured. This is the form a
 #                               client resolves its secret through (pi's
 #                               models.json apiKey: "!strata-ctl key --show …")
+#   strata-ctl install-dir        print the folder the server runs from and the
+#                               run configs live in (one rule, for strata-up and
+#                               strata-update.sh: ask, do not re-derive it)
 #
 # PORT defaults to $STRATA_PORT, then 8080 (strata-up and strata-tel read
 # $PORT, default 8080 — the same split as the splash trio).
 #
 # Server identity (env vars):
 #   STRATA_HOME   the Strata install, default ~/.tools/strata
-#   STRATA_MODEL  the run config tag; the config is $STRATA_HOME/strata-<tag>.json
+#   STRATA_MODEL  the run config tag; the config is <install-dir>/strata-<tag>.json
 #                 (setup.sh writes strata-<family-tag>-<pack>.json, e.g.
 #                 strata-unsloth-ud-q4_k_xl.json). Unset: the single strata-*.json
-#                 config in $STRATA_HOME is used, so one installed model needs
+#                 config in the install dir is used, so one installed model needs
 #                 nothing set.
+#
+# Since Strata 0.2.16 the install dir is $STRATA_HOME/terminal: that release moved
+# serve/, strata_control/, .venv and the run configs into terminal/ and the engine's
+# sources into engine/. An older install keeps them at the root, so the folder is
+# resolved, not assumed (see INSTALL_DIR below).
 #   STRATA_API_KEY if set, the key the server runs with; else the per-port key
 #                 file (strata-ctl key), so the key is always knowable
 #
@@ -138,6 +146,18 @@ LOG_DIR="$HOME/Library/Logs/strata"
 STRATA_HOME="${STRATA_HOME:-$HOME/.tools/strata}"
 STRATA_MODEL="${STRATA_MODEL:-}"
 
+# The Terminal's folder: 0.2.16 moved serve/, strata_control/, .venv and the run
+# configs into $STRATA_HOME/terminal, and an install made before it has them at the
+# root. Resolved from the file the server is started with, so a half-moved tree says
+# so at once (no server.py, no start) instead of serving from the wrong folder.
+# Everything below reads INSTALL_DIR; $STRATA_HOME stays the install ROOT (the
+# engine's build folders are $STRATA_HOME/engine/build-metal, not under here).
+if [ -f "$STRATA_HOME/terminal/serve/server.py" ]; then
+    INSTALL_DIR="$STRATA_HOME/terminal"
+else
+    INSTALL_DIR="$STRATA_HOME"
+fi
+
 TEMPERATURE="${TEMPERATURE:-}"
 TOP_P="${TOP_P:-}"
 TOP_K="${TOP_K:-}"
@@ -219,10 +239,10 @@ find_pid() {
 # may still be loading; that is normal for several minutes on a cold start).
 ready() { curl -sf -m 2 "$BASE_URL/health" >/dev/null 2>&1; }
 
-# The run configs in $STRATA_HOME (shared-settings files are the server's
+# The run configs in the install dir (shared-settings files are the server's
 # and .bak files are Strata's setup backups — neither is a config).
 list_configs() {
-    for f in "$STRATA_HOME"/strata-*.json; do
+    for f in "$INSTALL_DIR"/strata-*.json; do
         [ -f "$f" ] || continue
         case "$f" in *.shared-settings.json|*.bak) continue ;; esac
         echo "$f"
@@ -230,13 +250,13 @@ list_configs() {
 }
 
 # The run config's base name (strata-<tag>.json), or die. $STRATA_MODEL wins;
-# otherwise the single strata-*.json in $STRATA_HOME is used.
+# otherwise the single strata-*.json in the install dir is used.
 resolve_config() {
     if [ -n "$STRATA_MODEL" ]; then
         cfg="strata-${STRATA_MODEL}.json"
-        [ -f "$STRATA_HOME/$cfg" ] || {
-            echo "strata-ctl: no config $STRATA_HOME/$cfg (STRATA_MODEL=$STRATA_MODEL)" >&2
-            echo "  the config tag is the file's stem minus 'strata-' (see: ls $STRATA_HOME/strata-*.json)" >&2
+        [ -f "$INSTALL_DIR/$cfg" ] || {
+            echo "strata-ctl: no config $INSTALL_DIR/$cfg (STRATA_MODEL=$STRATA_MODEL)" >&2
+            echo "  the config tag is the file's stem minus 'strata-' (see: ls $INSTALL_DIR/strata-*.json)" >&2
             return 1
         }
         echo "$cfg"
@@ -249,7 +269,7 @@ resolve_config() {
         return 0
     fi
     if [ "${count:-0}" -eq 0 ]; then
-        echo "strata-ctl: no strata-*.json config in $STRATA_HOME" >&2
+        echo "strata-ctl: no strata-*.json config in $INSTALL_DIR" >&2
         if [ ! -d "$STRATA_HOME" ]; then
             echo "  the Strata install is missing — run the one-time install first (see the strata-tel README)" >&2
         else
@@ -257,7 +277,7 @@ resolve_config() {
         fi
         return 1
     fi
-    echo "strata-ctl: several run configs in $STRATA_HOME; set STRATA_MODEL=<tag>:" >&2
+    echo "strata-ctl: several run configs in $INSTALL_DIR; set STRATA_MODEL=<tag>:" >&2
     printf '%s\n' "$found" | sed 's/^/  /' >&2
     return 1
 }
@@ -267,7 +287,7 @@ resolve_config() {
 # persists POST /settings to it), so up merges only what is set and differs.
 shared_settings_file() {
     # $1 = the config's base name
-    echo "$STRATA_HOME/${1%.json}.shared-settings.json"
+    echo "$INSTALL_DIR/${1%.json}.shared-settings.json"
 }
 
 apply_shared_settings() {
@@ -354,14 +374,14 @@ for i, a in enumerate(args):
         val = args[i + 1] if i + 1 < len(args) else ""
     elif a.startswith(flag + "="):
         val = a[len(flag) + 1:]
-print(val)' "$STRATA_HOME/$1" 2>/dev/null
+print(val)' "$INSTALL_DIR/$1" 2>/dev/null
 }
 
 # One top-level key out of the run config (backend, model_name, port ...), as
 # opposed to the engine args config_flag reads. Empty when the key is absent.
 config_key() {
     KEY="$2" python3 -c 'import json, os, sys
-print(json.load(open(sys.argv[1])).get(os.environ["KEY"]) or "")' "$STRATA_HOME/$1" 2>/dev/null
+print(json.load(open(sys.argv[1])).get(os.environ["KEY"]) or "")' "$INSTALL_DIR/$1" 2>/dev/null
 }
 
 # Is a token count past a trained length? Prints 1 or 0. Both sides go through
@@ -389,7 +409,7 @@ print(1 if n(os.environ["WANT"]) > n(os.environ["TRAINED"]) else 0)' 2>/dev/null
 # never left behind by a run that only checked on a live server).
 apply_run_config() {
     cfg_name=$(resolve_config) || return 1
-    CFG="$STRATA_HOME/$cfg_name" TRAINED_CTX="${TRAINED_CTX:-262144}" \
+    CFG="$INSTALL_DIR/$cfg_name" TRAINED_CTX="${TRAINED_CTX:-262144}" \
     CTX="${CTX:-}" ROPE_SCALING="${ROPE_SCALING:-}" ROPE_SCALE="${ROPE_SCALE:-}" \
     CONV_CACHE_MIB="${CONV_CACHE_MIB:-}" CONV_CACHE_SLOTS="${CONV_CACHE_SLOTS:-}" \
     CONV_CACHE_MIN_FREE_MIB="${CONV_CACHE_MIN_FREE_MIB:-}" \
@@ -741,18 +761,18 @@ do_up() {
         echo "strata-ctl: $STRATA_HOME is missing — run the one-time install first (see the strata-tel README)" >&2
         return 1
     }
-    [ -x "$STRATA_HOME/.venv/bin/python" ] || {
-        echo "strata-ctl: $STRATA_HOME/.venv is missing — run Strata's ./setup.sh in $STRATA_HOME first" >&2
+    [ -x "$INSTALL_DIR/.venv/bin/python" ] || {
+        echo "strata-ctl: $INSTALL_DIR/.venv is missing — run Strata's ./setup.sh in $INSTALL_DIR first" >&2
         return 1
     }
     echo "starting strata ($cfg_name) on :$PORT ..."
     apply_shared_settings "$cfg_name" || return 1
     [ -n "$cfg_changes" ] && printf '%s\n' "$cfg_changes"
     mkdir -p "$LOG_DIR"
-    # The config is resolved from cwd by the server, so spawn from $STRATA_HOME;
+    # The config is resolved from cwd by the server, so spawn from the install dir;
     # exec keeps $! the server's own pid. Exported STRATA_* / STRATA_METAL_*
     # vars ride through in the environment.
-    ( cd "$STRATA_HOME" && exec nohup .venv/bin/python serve/server.py \
+    ( cd "$INSTALL_DIR" && exec nohup .venv/bin/python serve/server.py \
         --engine strata --config "$cfg_name" --port "$PORT" \
         --api-key "$(api_key_for)" >>"$LOG_FILE" 2>&1 ) &
     server_pid=$!
@@ -923,7 +943,7 @@ do_warm() {
 do_status() {
     pid=$(find_pid) || {
         echo "port :$PORT  not running (no listener, no live pid file)"
-        cfg=$(resolve_config 2>/dev/null) && echo "config $STRATA_HOME/$cfg"
+        cfg=$(resolve_config 2>/dev/null) && echo "config $INSTALL_DIR/$cfg"
         [ -f "$LOG_FILE" ] && echo "log    $LOG_FILE"
         return 0
     }
@@ -1139,5 +1159,6 @@ case "$cmd" in
     warm) do_warm ;;
     logs) do_logs ;;
     key) do_key ;;
+    install-dir) printf '%s\n' "$INSTALL_DIR" ;;
     *) echo "strata-ctl: unknown command: $cmd (try: strata-ctl help)" >&2; exit 1 ;;
 esac
