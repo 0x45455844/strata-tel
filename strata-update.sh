@@ -128,6 +128,24 @@ run git tag "$BK" HEAD
 echo "  left tree tagged $BK (rollback: strata-update.sh --rollback $BK)"
 
 # ---- 3. the new tree --------------------------------------------------------
+# A catch-up is merged in a throwaway worktree, and git refuses to check out a branch
+# another worktree holds, so that worktree goes away first - only when it is clean, and
+# only after saying which one it is removing.
+log "Release the worktree holding $TARGET"
+WT=$(git worktree list --porcelain | awk -v ref="refs/heads/$TARGET" '
+    $1 == "worktree" { w = $2 } $1 == "branch" && $2 == ref { print w }')
+if [ -n "$WT" ]; then
+    if [ -n "$(git -C "$WT" status --porcelain --untracked-files=no)" ]; then
+        echo "$WT holds $TARGET and has uncommitted changes; they would not come along:"
+        git -C "$WT" status --short
+        exit 1
+    fi
+    run git worktree remove "$WT"
+    echo "  $WT removed (the branch itself stays)"
+else
+    echo "  no worktree holds $TARGET"
+fi
+
 log "Checkout $TARGET"
 run git checkout "$TARGET"
 if [ "$DRY" = 1 ]; then
