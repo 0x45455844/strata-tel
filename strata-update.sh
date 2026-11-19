@@ -6,7 +6,8 @@
 # the target ref; build terminal/.venv (0.2.16 moved the Terminal into terminal/) and
 # install its packages; move the run configs there and re-path the layout inside them;
 # compile the Metal engine and the image encoder with upstream's own builder through
-# strata-build; smoke the two binaries; start the server again with strata-ctl up.
+# strata-build; smoke the two binaries; move the baseline branch; start the server
+# again with strata-ctl up.
 #
 # RUN IT AFTER QUITTING PI, with `strata-ctl stop` already done. The engine answering
 # this session is the one being replaced, and the server lazy-imports serve/*.py and
@@ -115,10 +116,14 @@ git rev-parse --verify -q "$TARGET^{commit}" >/dev/null || { echo "no such ref: 
 # what is checked out it IS this tree, or an older one, and the checkout below would
 # rebuild the older engine and re-serve it as an upgrade.
 if [ "$RUN_MODE" = update ] && git merge-base --is-ancestor "$TARGET" HEAD 2>/dev/null; then
-    echo "$TARGET is at or behind the checked-out tree ($(git rev-parse --short HEAD)): this would move backwards."
-    newer=$(git for-each-ref --sort=-committerdate --format='%(refname:short)' refs/heads/catchup/ | head -1)
-    [ -n "$newer" ] && echo "  newest catch-up branch here: $newer"
-    echo "  to go back on purpose: strata-update.sh --rollback $TARGET"
+    if [ "$(git rev-parse "$TARGET^{commit}")" = "$(git rev-parse HEAD)" ]; then
+        echo "already at $(git rev-parse --short HEAD): $TARGET is the checked-out tree, nothing to move."
+    else
+        echo "$TARGET is behind the checked-out tree ($(git rev-parse --short HEAD)): this would move backwards."
+        newer=$(git for-each-ref --sort=-committerdate --format='%(refname:short)' refs/heads/catchup/ | head -1)
+        [ -n "$newer" ] && echo "  newest catch-up branch here: $newer"
+        echo "  to go back on purpose: strata-update.sh --rollback $TARGET"
+    fi
     [ "$FORCE" = 1 ] || exit 1
     echo "  continuing anyway (--force)"
 fi
@@ -176,23 +181,6 @@ fi
 # 0.2.16 moved the Terminal into terminal/: the server, the venv and the run configs
 # all live there now, and the engine's sources moved to engine/. Asked of the ref, not
 # of the working tree, so --dry-run describes the tree it would move to.
-# The merged branch becomes the baseline: `next` is where the next catch-up worktree is
-# seeded from, so leave it on the tree that is now live. Fast-forward only, and only for a
-# catchup/* branch - a sha or tag checkout moves nothing.
-case "$TARGET" in
-    catchup/*)
-        if git merge-base --is-ancestor next "$TARGET" 2>/dev/null; then
-            if [ "$DRY" = 1 ] || git branch -f next "$TARGET" 2>/dev/null; then
-                echo "  + git branch -f next $TARGET"
-                echo "  next now points at $TARGET: the next catch-up seeds from this tree"
-            else
-                echo "  next is held by another worktree; move it by hand: git branch -f next $TARGET"
-            fi
-        else
-            echo "  next has diverged from $TARGET; left alone (fast-forward only here)"
-        fi ;;
-esac
-
 NEW_LAYOUT=0
 git cat-file -e "$TARGET:terminal/serve/server.py" 2>/dev/null && NEW_LAYOUT=1
 INSTALL_DIR=$( [ "$NEW_LAYOUT" = 1 ] && echo "$REPO/terminal" || echo "$REPO" )
@@ -345,7 +333,28 @@ else
     echo "  engine and encoder answer; the model itself is loaded by the start below"
 fi
 
-# ---- 8. serve again ---------------------------------------------------------
+# ---- 8. the baseline --------------------------------------------------------
+# The merged branch becomes the baseline, and this is the point where it is earned: the
+# build and the smoke test have passed, so a failure below is a start failure, not a bad
+# tree. `next` is where the next catch-up worktree is seeded from, so leave it on the tree
+# that is now live. Fast-forward only, and only for a catchup/* branch - a sha or tag
+# checkout moves nothing.
+log "Baseline"
+case "$TARGET" in
+    catchup/*)
+        if ! git merge-base --is-ancestor next "$TARGET" 2>/dev/null; then
+            echo "  next has diverged from $TARGET; left alone (fast-forward only here)"
+        elif [ "$DRY" = 1 ] || git branch -f next "$TARGET" 2>/dev/null; then
+            echo "  + git branch -f next $TARGET"
+            echo "  next now points at $TARGET: the next catch-up seeds from this tree"
+        else
+            held=$(git worktree list --porcelain | awk '/^worktree /{w=$2} $1 == "branch" && $2 == "refs/heads/next" {print w}')
+            echo "  next is used by the worktree ${held:-at another path}; end that checkout first:"
+            echo "    git worktree remove ${held:-<path>} && git branch -f next $TARGET"
+        fi ;;
+esac
+
+# ---- 9. serve again ---------------------------------------------------------
 if [ "$DO_UP" = 0 ]; then
     log "Done; not starting (--no-up)"
     echo "  when you want it: $CTL up $PORT   then   $CTL status $PORT"
