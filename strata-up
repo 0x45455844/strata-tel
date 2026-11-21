@@ -35,10 +35,11 @@
 #                    default 180
 #   CTX              the context to serve: 65536 | 128k | 256k | 1m. Applied to
 #                    the run config by strata-ctl up (with rope scaling past the
-#                    trained length). It is NOT written to models.json: a row
-#                    carries a contextWindow exactly when nothing probes it, and
-#                    every Strata row is loopback, so the scout dials it every
-#                    startup and reports the window the engine really serves.
+#                    trained length). It is NOT written to models.json: this
+#                    script never states a window. The scout dials the engine on
+#                    every startup and reports the number it really serves, and a
+#                    row carries one only when nothing probes it — then it is its
+#                    author's, and a launch leaves it alone.
 #                    Unset: whatever the config already says.
 #                    An exported CTX is a standing order, so the restart it
 #                    needs is only ever done for a CTX the caller passed, and
@@ -491,10 +492,10 @@ try:
         model = {"id": model_id, "reasoning": True,
                  "input": ["text", "image"] if vision == "1" else ["text"]}
     provider["models"] = [model]
-    # No contextWindow, and no maxTokens: a row carries a window exactly when
-    # nothing probes it, and the scout probes every origin this script can write
-    # (loopback, by construction). pi's compaction is driven by the model's
-    # number, so the one it gets is the one the engine answers with live.
+    # No contextWindow, and no maxTokens: this writer never states a window. The
+    # row it creates is loopback and the scout dials it every startup, so the
+    # number pi compacts on is the one the engine answers with live; a row that
+    # already carries one was typed by someone, and is left exactly as it is.
     # Build the new file first and validate it; only then swap, so a
     # failure can never leave the original without its replacement.
     fd, tmp = tempfile.mkstemp(dir=path.parent)
@@ -516,8 +517,10 @@ finally:
 for gone in dropped:      # the whole entry, so a hand-tuned one is copy-paste back
     print(f"note: '{key}' no longer lists {json.dumps(gone, sort_keys=True)}"
           f" — one model per provider, and this launch chose {model_id}", file=sys.stderr)
+kept = model.get("contextWindow")
 print(f"provider {key} -> {path}: {model_id} (key set, no samplingParams, "
-      f"no contextWindow — the scout probes the window)")
+      + (f"contextWindow {kept} kept as written)" if isinstance(kept, int)
+         else "no contextWindow — the scout probes the window)"))
 PYWRITER
 
 # --- 4. Exec pi wired to it -------------------------------------------------

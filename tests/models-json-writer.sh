@@ -122,6 +122,8 @@ expect "a launch leaves a hand-typed window alone" \
 	"$(get "$typed" "['providers']['Strata']['models'][0].get('contextWindow')")" "200000"
 expect "…and the hand-typed maxTokens" \
 	"$(get "$typed" "['providers']['Strata']['models'][0].get('maxTokens')")" "4096"
+says "…and the launch says the number in the row is the author's, not its own" \
+	"kept as written"
 
 # --- 2. a fresh box: the provider, the reference, one stub row --------------
 f="$t/fresh.json"
