@@ -519,7 +519,7 @@ for gone in dropped:      # the whole entry, so a hand-tuned one is copy-paste b
           f" — one model per provider, and this launch chose {model_id}", file=sys.stderr)
 kept = model.get("contextWindow")
 print(f"provider {key} -> {path}: {model_id} (key set, no samplingParams, "
-      + (f"contextWindow {kept} kept as written)" if isinstance(kept, int)
+      + (f"contextWindow {kept} kept as written)" if kept is not None
          else "no contextWindow — the scout probes the window)"))
 PYWRITER
 
