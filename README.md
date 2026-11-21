@@ -1,5 +1,6 @@
 <!-- budget: ≤ 300 lines / 20 KB — read whole by whoever sets up or catches up a Mac.
-     At 297 / 18.6 KB → ok. Check: ~/.pi/scripts/doc-budget -->
+     At 299 / 18.7 KB → ok (one line of headroom: what is added here is taken here).
+     Check: ~/.pi/scripts/doc-budget -->
 
 # strata-tel
 
@@ -102,7 +103,9 @@ strata-up: choice [1], or paste a config tag:
   nothing named? It stops and lists the tags instead of picking one for you.
 - **One provider, one model.** The `Strata` entry in `models.json` is rewritten
   to hold exactly the model this launch chose, so pi has no second entry to
-  switch to mid-session and no stale id to trip over. A model change is a new
+  switch to mid-session and no stale id to trip over. The entry it writes is the
+  **loopback** one on the port: a declared entry pointing at another machine is
+  left alone and this port gets an entry beside it. A model change is a new
   `strata-up`, never a `/model`.
 - **Rehearse it without touching anything:** `STRATA_UP_DRY=1 strata-up` makes
   the choice, prints it, and stops before the server or `models.json`.
@@ -292,6 +295,5 @@ The old tree's `.venv` and `build-metal/` are left in place, so
 - `strata-prune` — drop the files setup downloaded and the engine never
   opens (the repacked shards, the draft's BF16 tensors). Dry run unless
   `--yes`; writes `models/RESTORE.md` with the pinned URLs and hashes.
-- `tests/` — the gates, run by `npm test` (the same entry point in every repo).
-  `tests/models-json-writer.sh` runs the `strata-up` models.json writer against
-  fixtures: no engine, no box state.
+- `tests/` — the gates. `tests/models-json-writer.sh` runs the `strata-up`
+  models.json writer against fixtures: no engine, no box state.

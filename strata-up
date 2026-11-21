@@ -427,7 +427,8 @@ else
 fi
 
 # --- 3. Write the Strata provider into models.json -------------------------
-# The provider is the one already pointing at this port (or a new entry), and it
+# The provider is the LOOPBACK entry already pointing at this port (or a new
+# entry beside whatever else is declared), and it
 # ends up with exactly one model: step 0a's. Nothing else is ever listed.
 # No samplingParams: sampling truth lives on the server (shared-settings.json,
 # applied by strata-ctl up from the same env vars). If a per-client override
@@ -440,6 +441,13 @@ python3 - "$MODELS_JSON" "$PI_PROVIDER_NAME" "$MODEL_ID" "$PORT" "$KEY_REFERENCE
 import fcntl, json, os, stat, sys, tempfile
 from contextlib import suppress
 from pathlib import Path
+from urllib.parse import urlparse
+
+
+def is_local(url):
+    """Is this endpoint on THIS machine? A port number says nothing about which
+    machine — see the caller."""
+    return (urlparse(str(url)).hostname or "").lower() in ("localhost", "127.0.0.1", "0.0.0.0", "::1")
 
 path = Path(sys.argv[1]).expanduser().resolve()
 provider_name, model_id, port, key_reference, vision = sys.argv[2:7]
@@ -451,10 +459,17 @@ try:
     fcntl.flock(lock_fd, fcntl.LOCK_EX)
     config = json.loads(path.read_text()) if path.exists() else {}
     providers = config.setdefault("providers", {})
+    # One entry per port: reuse whatever already serves THIS one. The host has to
+    # be loopback, and that is not a detail — a suffix match on `:8080` also hits
+    # `http://100.90.65.49:8080/v1`, and adopting that entry overwrites another
+    # Mac's apiKey with this box's local key reference and drops the row its
+    # author typed. Same rule splash-up follows, and the one the key store follows
+    # (agent/lib/engine-secret.ts, localPort).
     match = next(
         ((k, p) for k, p in providers.items()
-         if p.get("baseUrl", "").rstrip("/").endswith(f":{port}/v1")
-         or p.get("baseUrl", "").rstrip("/").endswith(f":{port}")),
+         if isinstance(p, dict) and is_local(p.get("baseUrl", ""))
+         and (str(p.get("baseUrl", "")).rstrip("/").endswith(f":{port}/v1")
+              or str(p.get("baseUrl", "")).rstrip("/").endswith(f":{port}"))),
         None,
     )
     if match is not None:
@@ -465,14 +480,22 @@ try:
                   f"'pi --provider {provider_name}' resolves through the scout's live registration",
                   file=sys.stderr)
     else:
+        # Nothing on this port to adopt, so the name is free or it belongs to an
+        # entry this match refused — another port, or a remote host that merely
+        # shares the port number. A refused entry is not ours to overwrite: write
+        # beside it, and stop rather than guess if that name is taken too.
         key = provider_name
-        clash = providers.get(provider_name)
+        clash = providers.get(key)
         if isinstance(clash, dict):
-            clash_port = str(clash.get("baseUrl", "")).rsplit(":", 1)[-1].split("/")[0]
-            if clash_port and clash_port != port:
-                key = f"{provider_name}:{port}"
-                print(f"warning: the declared entry '{provider_name}' points at port {clash_port}; "
-                      f"adding '{key}' instead (no clobbering the other port's entry)", file=sys.stderr)
+            key = f"{provider_name}:{port}"
+            if isinstance(providers.get(key), dict):
+                raise SystemExit(
+                    f"both '{provider_name}' and '{key}' are declared and neither is a "
+                    f"loopback engine on :{port}; refusing to overwrite either. "
+                    f"models.json was left alone.")
+            print(f"warning: the declared entry '{provider_name}' is not this port's engine "
+                  f"({clash.get('baseUrl', 'no baseUrl')}); adding '{key}' instead "
+                  f"(no clobbering an entry this launch does not own)", file=sys.stderr)
         provider = {
             "baseUrl": f"http://127.0.0.1:{port}/v1",
             "api": "openai-completions",

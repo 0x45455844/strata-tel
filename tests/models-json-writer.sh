@@ -7,12 +7,15 @@
 # server-side (shared settings), the window is probed. Everything else in the
 # file is the author's, and a launch must leave it alone.
 #
-# Two failures it exists to catch, both silent:
+# Three failures it exists to catch, all silent:
 #   * a second model in the array: pi would offer an id the port cannot serve;
 #   * a `contextWindow` in the row (case 1): every row this writer creates is
 #     loopback by construction, so every one of them is a row the scout probes and
 #     re-registers at startup — see the case for why a number here is the wrong
 #     place for the window.
+#   * a provider adopted by PORT ALONE (case 7): on a box that declares a remote
+#     engine under the same port number, that is another Mac's entry, and writing
+#     through it swaps in this box's key and deletes a hand-authored row.
 #
 # Run it after touching the PYWRITER block in strata-up:
 #
@@ -38,6 +41,8 @@ bad()    { echo "  FAIL $1"; fail=1; }
 expect() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 — got [$2] want [$3]"; fi; }
 # says <label> <needle>   (against $out from the last writer call)
 says()   { case "$out" in *"$2"*) ok "$1";; *) bad "$1 — output was: $out";; esac; }
+# silent <label> <needle>  — the line must NOT be there
+silent() { case "$out" in *"$2"*) bad "$1 — output was: $out";; *) ok "$1";; esac; }
 
 # ------------------------------------------------------------- the writer ----
 # Extracted, not copied: a second copy of the writer is a second answer, and the
@@ -73,9 +78,8 @@ json.dump({'providers':$2}, open(sys.argv[1],'w'), indent=2)" "$1"
 # replaces a probed provider's whole model list, so a number written here is read
 # only before the first probe. pi's compaction is driven by the model's window:
 # too small and the session compacts early, too big and it dies on a
-# context-length error. The re-point path tests no origin at all — it finds the
-# row by port suffix — so the rule it obeys is the origin-free one: never state
-# the window, neither on a loopback row (the probe owns it) nor on a remote one
+# context-length error. The re-point path finds its row by provider, not by
+# origin, so the rule it obeys is the origin-free one: never state the window, neither on a loopback row (the probe owns it) nor on a remote one
 # (its author does).
 #
 # THE GATE for roadmap G1c: `CTX=128k strata-up` still dials the engine — the
@@ -208,7 +212,63 @@ expect "a declared Strata on another port is not clobbered" \
 	"$(get "$clash" "['providers']['Strata']['models'][0]['id']")" '"other/port"'
 expect "…and this port gets its own entry" \
 	"$(get "$clash" "['providers']['Strata:8080']['models'][0]['id']")" '"unsloth/A:Q4"'
-says "…with a warning naming both" "points at port 8090"
+says "…with a warning naming what it refused" "is not this port's engine"
+
+# --- 7. a port number does not identify a machine ---------------------------
+# The match is by port, and a suffix match on `:8080` also matches
+# `http://100.90.65.49:8080/v1`: another Mac's engine, on the same number, on a
+# box that runs both. Adopting it wrote that provider's apiKey with THIS box's
+# local key reference (so every request to the remote engine authenticates with a
+# key it was never handed) and replaced its one model row with a local id, which
+# the remote server 404s. Measured before the fix: the remote entry came back as
+# `{'apiKey': 'REF', 'models': [{'id': 'unsloth/A:Q4', …}]}`.
+remote="$t/remote.json"
+write_fixture "$remote" "{'Strata2':{'baseUrl':'http://100.90.65.49:8080/v1','apiKey':'remote-key','models':[{'id':'other/Mac','contextWindow':262144,'maxTokens':16384}]}}"
+run_writer "$remote" Strata "unsloth/A:Q4" 8080 'local-ref' 1
+silent "…so it is not adopted: no 'adopting' note in the launch output" "adopting"
+expect "…so its key reference is untouched" \
+	"$(get "$remote" "['providers']['Strata2']['apiKey']")" '"remote-key"'
+expect "…its hand-authored row survives, window and all" \
+	"$(get "$remote" "['providers']['Strata2']['models']")" \
+	'[{"contextWindow": 262144, "id": "other/Mac", "maxTokens": 16384}]'
+expect "…and the launch puts its own row on the loopback origin instead" \
+	"$(get "$remote" "['providers']['Strata']['baseUrl']")" '"http://127.0.0.1:8080/v1"'
+expect "…created with no window of its own" \
+	"$(get "$remote" "['providers']['Strata']['models'][0].get('contextWindow')")" "null"
+
+# The same machine, named: an entry pointing at the local engine through another
+# loopback spelling IS this port's engine, and is adopted rather than duplicated.
+for host in localhost 127.0.0.1 ::1; do
+	case "$host" in *:*) url="http://[$host]:8080/v1";; *) url="http://$host:8080/v1";; esac
+	loc="$t/local-$host.json"
+	write_fixture "$loc" "{'old-name':{'baseUrl':'$url','apiKey':'k','models':[{'id':'unsloth/A:Q4'}]}}"
+	run_writer "$loc" Strata "unsloth/A:Q4" 8080 'REF' 1
+	expect "a loopback spelling ($host) is still this port's engine" \
+		"$(get "$loc" "['providers'].keys().__len__()")" "1"
+done
+
+# And a declared entry of the launcher's own name that is REMOTE on the SAME port
+# is refused, not overwritten: the name is taken by something this launch does
+# not own, so the local engine gets one beside it.
+same="$t/same-port-remote.json"
+write_fixture "$same" "{'Strata':{'baseUrl':'http://100.90.65.49:8080/v1','apiKey':'remote-key','models':[{'id':'other/Mac'}]}}"
+run_writer "$same" Strata "unsloth/A:Q4" 8080 'local-ref' 1
+expect "a remote entry named 'Strata' keeps its entry on the same port" \
+	"$(get "$same" "['providers']['Strata']['apiKey']")" '"remote-key"'
+expect "…and the local engine is written beside it" \
+	"$(get "$same" "['providers']['Strata:8080']['baseUrl']")" '"http://127.0.0.1:8080/v1"'
+
+# Both names taken and neither is this port's: the launch stops with a name in
+# its mouth rather than picking one to destroy.
+double="$t/double.json"
+write_fixture "$double" "{'Strata':{'baseUrl':'http://100.90.65.49:8080/v1','apiKey':'a','models':[]},\
+'Strata:8080':{'baseUrl':'http://100.90.65.49:8080/v1','apiKey':'b','models':[]}}"
+before=$(shasum "$double" | cut -d' ' -f1)
+out=$(python3 "$t/writer.py" "$double" Strata "unsloth/A:Q4" 8080 'local-ref' 1 2>&1); rc=$?
+expect "a launch with nowhere to write exits non-zero" "$([ $rc -ne 0 ] && echo yes || echo no)" "yes"
+says "…naming both entries it refused" "refusing to overwrite either"
+expect "…and leaves models.json byte-identical" \
+	"$(shasum "$double" | cut -d' ' -f1)" "$before"
 
 echo
 [ $fail -eq 0 ] && echo "ALL PASS" || echo "FAILED"
