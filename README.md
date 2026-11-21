@@ -1,5 +1,5 @@
 <!-- budget: ≤ 300 lines / 20 KB — read whole by whoever sets up or catches up a Mac.
-     At 294 / 18.4 KB → ok. Check: ~/.pi/scripts/doc-budget -->
+     At 297 / 18.6 KB → ok. Check: ~/.pi/scripts/doc-budget -->
 
 # strata-tel
 
@@ -134,7 +134,8 @@ manage it with `strata-ctl`, not the terminal.
 | `PI_PROVIDER_NAME` | Strata | the models.json provider entry (strata-up) |
 | `STRATA_UP_DRY` | off | set: make the model choice, print it, stop before the server and models.json (strata-up) |
 | `STRATA_UP_WAIT` | 180 | seconds a non-terminal `strata-up` waits for a server that is up but still loading to report its model id |
-| `CTX` | the config's `--max-context` | context to serve: `65536` / `128k` / `256k` / `1m`. `strata-ctl up` rewrites the run config with it (plus rope scaling past the trained length, **which the Metal engine ignores**) and `strata-up` writes the same number to `models.json` as `contextWindow`. Past the trained window the model loses accuracy — see Gotchas. Because an exported `CTX` is a standing order, `strata-up` only restarts a live server for a `CTX` you actually passed, and never while it is busy |
+| `CTX` | the config's `--max-context` | context to serve: `65536` / `128k` / `256k` / `1m`. `strata-ctl up` rewrites the run config with it (plus rope scaling past the trained length, **which the Metal engine ignores**); `strata-up` writes no window into `models.json` — pi reads it off the live
+server (see below). Past the trained window the model loses accuracy — see Gotchas. Because an exported `CTX` is a standing order, `strata-up` only restarts a live server for a `CTX` you actually passed, and never while it is busy |
 | `ROPE_SCALING` / `ROPE_SCALE` | auto (`yarn`, `CTX/TRAINED_CTX`) | only meaningful with `CTX` past `TRAINED_CTX` (default 262144, the trained length of the pack). `none`\|`linear`\|`yarn` and a number above 0, or `up` refuses: the engine exits at start on a type it does not know, and reads a non-number as no extension at all. **The Metal engine ignores both** — it logs the scaling and reads an unscaled table of its own, so past the trained length the angles are raw extrapolation (see Gotchas) |
 | `CONV_CACHE_MIB` | 0 (off) | host RAM the engine may park finished conversations in (`--conversation-cache-mib`). `8192` is the documented recommendation; needs `--prompt-cache > 0`, which is the default |
 | `CONV_CACHE_SLOTS` / `CONV_CACHE_MIN_FREE_MIB` / `CONV_CACHE_MIN_TOKENS` / `CONV_CACHE_PARK_GAIN` | engine defaults (4 / 2560 / 0 / 0) | the other parking knobs; ignored while `CONV_CACHE_MIB` is off |
@@ -153,16 +154,15 @@ engine's own free-VRAM figure the same way.
 
 The number matters twice: the engine allocates the K/V for it **at start**
 (~2.5 GiB per 64k tokens here, fp16 — see Gotchas), and pi sizes its
-compaction to the model's `contextWindow` in `models.json`, which defaults to
-**128000** when unset. Left alone, a 64k engine had a pi that thought it had
-128k (overflow at the server) and a 256k engine had one that compacted at 128k
-(half the window unused). So `strata-up` writes the number the engine will
-actually serve: the config's after a restart, the **live** one when the server
-is busy, when `/status` says nothing (silence is not proof of idle), or when
-the config merely drifted (Strata's own `--setup` resets `--max-context`) — a
-drifted config alone never restarts a shared engine. It restarts before writing
-`models.json`, so a context that will not fit cannot leave a dead port behind a
-file advertising it. `CTX=256k strata-up` is the whole change.
+compaction to the model's window. That window is **probed, not declared**: the
+scout dials Strata on every startup (`/v1/status`, `/v1/models` `meta.n_ctx`),
+so `strata-up` writes no `contextWindow` into the row — a hand-echoed copy of a
+dial goes stale in silence, and pi would compact on a number the engine stopped
+serving. What `CTX` decides here is whether the **server** has to change:
+`strata-up` restarts a live engine for a `CTX` you passed, never for a config
+that merely drifted (Strata's own `--setup` resets `--max-context`), and it
+restarts before writing `models.json`, so a context that will not fit cannot
+leave a dead port behind. `CTX=256k strata-up` is the whole change.
 
 ## Sampling: where the truth lives
 
@@ -257,7 +257,7 @@ The old tree's `.venv` and `build-metal/` are left in place, so
 - **A busy server is not restarted for a context.** The port is shared, so
   `strata-up` only restarts for a `CTX` you passed, only while `/status`
   reports nothing in flight, and not at all if `/status` cannot be read; on any
-  of those it sizes pi to the live context and the config waits for
+  of those pi runs on the live context and the config waits for
   `strata-ctl restart`. A different **model** is a hard mismatch and does
   restart, mid-turn if it has to (with a warning first).
 - **One request at a time** on the Mac build (`--parallel` is not ported);
@@ -292,3 +292,6 @@ The old tree's `.venv` and `build-metal/` are left in place, so
 - `strata-prune` — drop the files setup downloaded and the engine never
   opens (the repacked shards, the draft's BF16 tensors). Dry run unless
   `--yes`; writes `models/RESTORE.md` with the pinned URLs and hashes.
+- `tests/` — the gates, run by `npm test` (the same entry point in every repo).
+  `tests/models-json-writer.sh` runs the `strata-up` models.json writer against
+  fixtures: no engine, no box state.

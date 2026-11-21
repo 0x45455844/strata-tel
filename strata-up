@@ -35,9 +35,11 @@
 #                    default 180
 #   CTX              the context to serve: 65536 | 128k | 256k | 1m. Applied to
 #                    the run config by strata-ctl up (with rope scaling past the
-#                    trained length) and written to models.json as the model's
-#                    contextWindow, so pi compacts where the engine actually
-#                    overflows. Unset: whatever the config already says.
+#                    trained length). It is NOT written to models.json: a row
+#                    carries a contextWindow exactly when nothing probes it, and
+#                    every Strata row is loopback, so the scout dials it every
+#                    startup and reports the window the engine really serves.
+#                    Unset: whatever the config already says.
 #                    An exported CTX is a standing order, so the restart it
 #                    needs is only ever done for a CTX the caller passed, and
 #                    never while the server is busy (see step 2 below).
@@ -283,9 +285,8 @@ PYEOF
 cfg_name=$(printf '%s\n' "$resolved" | sed -n 1p)
 MODEL_ID=$(printf '%s\n' "$resolved" | sed -n 2p)
 VISION=$(printf '%s\n' "$resolved" | sed -n 3p)
-# The context pi is told is the config's, read after strata-ctl up has applied
-# CTX to it, or the live engine's when the two disagree and no restart is due
-# (step 2). Same last-occurrence rule as strata-ctl's config_flag.
+# The context the config asks for, read after strata-ctl up has applied CTX to
+# it. Same last-occurrence rule as strata-ctl's config_flag.
 
 # Read one engine flag out of the resolved run config ("" when absent).
 read_cfg_flag() {
@@ -316,9 +317,9 @@ export STRATA_MODEL
 
 # --- 1. Make the server ready on $PORT ------------------------------------
 # Before models.json, because strata-ctl up is what validates CTX and writes
-# it into the run config: pi must not be handed a contextWindow the config
-# refused (rope scaling none past the trained window, parking with no prompt
-# cache), and those refusals only surface here.
+# it into the run config: a context the config refuses (rope scaling none past
+# the trained window, parking with no prompt cache) must fail before pi is
+# started on a port that cannot serve it, and those refusals only surface here.
 "$STRATA_CTL_DIR/strata-ctl" up "$PORT" \
     || die "strata-ctl up failed (its own line above says why); models.json was left alone"
 # CTX has landed in the config by now (up refuses a value it cannot apply), so
@@ -374,22 +375,17 @@ if [ -n "$LIVE_MODEL" ] && [ "$LIVE_MODEL" != "$MODEL_ID" ]; then
     LIVE_CTX=$(live_ctx)
 fi
 
-# The context pi is told: the config's, unless the engine is live on another
-# one. Then a restart is due only for a CTX the caller actually passed — an
-# exported CTX is a standing order, and a config that drifted on its own
-# (Strata's setup resets --max-context) must not restart a shared engine by
-# itself — and never while the server is busy or /status cannot be read. Either
-# way pi gets the number that is really serving, so it can neither overflow the
-# engine nor sit on half of a window it was never given.
-CTX_PI="$CTX_CFG"
-# With nothing in the config to go on, the live engine still beats leaving pi on
-# its 128000 default.
-[ -z "$CTX_PI" ] && [ -n "$LIVE_CTX" ] && CTX_PI="$LIVE_CTX"
+# A context the engine does not serve is a restart decision, not a number to
+# publish: pi reads the window off the live server (the scout probes it), and
+# what is decided here is whether the server has to change under it. A restart
+# is due only for a CTX the caller actually passed — an exported CTX is a
+# standing order, and a config that drifted on its own (Strata's setup resets
+# --max-context) must not restart a shared engine by itself — and never while the
+# server is busy or /status cannot be read.
 if [ -n "$LIVE_CTX" ] && [ -n "$CTX_CFG" ] && [ "$LIVE_CTX" != "$CTX_CFG" ]; then
     if [ -z "$CTX" ]; then
         echo "strata-up: note: :$PORT runs ctx $LIVE_CTX, the config says $CTX_CFG"
-        echo "  pi is sized to $LIVE_CTX; CTX=<n> strata-up, or strata-ctl restart $PORT, changes it"
-        CTX_PI="$LIVE_CTX"
+        echo "  pi is sized to the live $LIVE_CTX; CTX=<n> strata-up, or strata-ctl restart $PORT, applies $CTX_CFG"
     else
         state=$(live_state)
         if [ -z "$state" ]; then
@@ -398,19 +394,16 @@ if [ -n "$LIVE_CTX" ] && [ -n "$CTX_CFG" ] && [ "$LIVE_CTX" != "$CTX_CFG" ]; the
             # changed shape) and someone's turn is exactly what a wrong guess
             # costs — so defer and let pi run on what is live.
             echo "strata-up: :$PORT runs ctx $LIVE_CTX, the config asks $CTX_CFG; /status said nothing, so no restart"
-            echo "  pi is sized to $LIVE_CTX; strata-ctl restart $PORT applies $CTX_CFG when you are sure it is idle"
-            CTX_PI="$LIVE_CTX"
+            echo "  pi is sized to the live $LIVE_CTX; strata-ctl restart $PORT applies $CTX_CFG when you are sure it is idle"
         elif [ "${state%% *}" = 1 ]; then
             echo "strata-up: :$PORT runs ctx $LIVE_CTX, the config asks $CTX_CFG; not restarting a busy server (${state##* } queued)"
-            echo "  pi is sized to $LIVE_CTX for this session; apply it when the server is idle: strata-ctl restart $PORT"
-            CTX_PI="$LIVE_CTX"
+            echo "  pi is sized to the live $LIVE_CTX for this session; apply it when the server is idle: strata-ctl restart $PORT"
         else
             echo "strata-up: :$PORT runs ctx $LIVE_CTX; restarting with ctx $CTX_CFG"
             "$STRATA_CTL_DIR/strata-ctl" restart "$PORT" || die "server restart failed"
             LIVE_CTX=$(live_ctx)
             [ -z "$LIVE_CTX" ] || [ "$LIVE_CTX" = "$CTX_CFG" ] \
                 || die "server still runs ctx $LIVE_CTX after restart, expected $CTX_CFG (log: $HOME/Library/Logs/strata/serve-$PORT.log)"
-            CTX_PI="$CTX_CFG"
         fi
     fi
 fi
@@ -438,13 +431,17 @@ fi
 # No samplingParams: sampling truth lives on the server (shared-settings.json,
 # applied by strata-ctl up from the same env vars). If a per-client override
 # is ever wanted, write samplingParams here — the scout's carry-over sends it.
-python3 - "$MODELS_JSON" "$PI_PROVIDER_NAME" "$MODEL_ID" "$PORT" "$KEY_REFERENCE" "$VISION" "$CTX_PI" <<'PYEOF' || die "failed to update models.json"
+# No contextWindow either, and for the same kind of reason: the number is not
+# this script's to own. The scout dials Strata on every startup (/v1/status
+# context, /v1/models meta.n_ctx) and a hand-echoed copy of that dial goes stale
+# in silence — see ext-scout `models-json-bootstrap.md`.
+python3 - "$MODELS_JSON" "$PI_PROVIDER_NAME" "$MODEL_ID" "$PORT" "$KEY_REFERENCE" "$VISION" <<'PYWRITER' || die "failed to update models.json"
 import fcntl, json, os, stat, sys, tempfile
 from contextlib import suppress
 from pathlib import Path
 
 path = Path(sys.argv[1]).expanduser().resolve()
-provider_name, model_id, port, key_reference, vision, ctx = sys.argv[2:8]
+provider_name, model_id, port, key_reference, vision = sys.argv[2:7]
 dropped = []
 
 path.parent.mkdir(parents=True, exist_ok=True)
@@ -494,14 +491,10 @@ try:
         model = {"id": model_id, "reasoning": True,
                  "input": ["text", "image"] if vision == "1" else ["text"]}
     provider["models"] = [model]
-    # pi's own default contextWindow is 128000, and compaction is driven by it:
-    # left unset on a 256k engine pi compacts at 128k, left too high on a 64k
-    # one pi sends a prompt the server refuses. The number passed in is the one
-    # the engine will actually serve: the config's when a restart applied it (or
-    # the server is not up to disagree), the live one when it is busy and the
-    # restart waits.
-    if ctx.isdigit():
-        model["contextWindow"] = int(ctx)
+    # No contextWindow, and no maxTokens: a row carries a window exactly when
+    # nothing probes it, and the scout probes every origin this script can write
+    # (loopback, by construction). pi's compaction is driven by the model's
+    # number, so the one it gets is the one the engine answers with live.
     # Build the new file first and validate it; only then swap, so a
     # failure can never leave the original without its replacement.
     fd, tmp = tempfile.mkstemp(dir=path.parent)
@@ -523,9 +516,9 @@ finally:
 for gone in dropped:      # the whole entry, so a hand-tuned one is copy-paste back
     print(f"note: '{key}' no longer lists {json.dumps(gone, sort_keys=True)}"
           f" — one model per provider, and this launch chose {model_id}", file=sys.stderr)
-print(f"provider {key} -> {path}: {model_id} (key set, no samplingParams"
-      + (f", contextWindow {ctx})" if ctx.isdigit() else ")"))
-PYEOF
+print(f"provider {key} -> {path}: {model_id} (key set, no samplingParams, "
+      f"no contextWindow — the scout probes the window)")
+PYWRITER
 
 # --- 4. Exec pi wired to it -------------------------------------------------
 command -v pi >/dev/null 2>&1 || die "pi not found in PATH"
