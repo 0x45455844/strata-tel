@@ -224,15 +224,23 @@ BASE_URL="http://127.0.0.1:${PORT}"
 # minted a real secret named "--help", and `key ../outside` wrote one level UP,
 # out of the store. Both exited 0. Checked at the two places a key file is
 # touched, before any write, so a typo is an error instead of a parallel secret.
+
 key_name_ok() {
-    case "$1" in
-        [A-Za-z0-9]*) ;;      # must START with a letter/digit: kills '--help',
-        *) return 1 ;;        # '../x', '..', and the empty name
-    esac
-    case "$1" in
-        *[!A-Za-z0-9._-]*) return 1 ;;   # only these chars: kills '8100/x', 'a b'
-    esac
-    return 0
+    # LC_ALL=C, and a subshell so it stays scoped to these two patterns: a
+    # bracket RANGE is locale-dependent, so in a UTF-8 locale `[A-Za-z0-9]` also
+    # matches an accented codepoint and `strata-ctl key é` mints a key file
+    # named `é` — which the python mirror below (an ASCII-only regex, as python
+    # ranges are) then reports as breaking the rule. One rule means one byte
+    # alphabet on both sides.
+    ( LC_ALL=C
+      case "$1" in
+          [A-Za-z0-9]*) ;;    # must START with a letter/digit: kills '--help',
+          *) exit 1 ;;        # '../x', '..', 'é', and the empty name
+      esac
+      case "$1" in
+          *[!A-Za-z0-9._-]*) exit 1 ;;   # only these bytes: kills '8100/x', 'a b'
+      esac
+      exit 0 )
 }
 
 require_key_name() {
@@ -1251,22 +1259,40 @@ for name, p in providers.items():
     if m:
         refs.setdefault(m.group(1), []).append(name)
 
+# The python mirror of key_name_ok above (which matches under LC_ALL=C, so this
+# ASCII-only class is the same alphabet); change one, change both.
+name_ok = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*").fullmatch
+
 files = sorted(p.name for p in key_dir.iterdir() if p.is_file()) if key_dir.is_dir() else []
+broken = []
 for n in files:
     who = refs.get(n)
-    print(f"{n}\t{'referenced by: ' + ', '.join(sorted(who)) if who else 'STRAY — no declared provider references it'}")
+    if not name_ok(n):
+        # A file the store would no longer mint, and a reference no client can
+        # resolve: `key --show <n>` refuses the name, so every request through
+        # that provider 401s. Vouching for it ("referenced by: X") would be the
+        # census trusting the broken half of the mistake instead of naming it.
+        broken.append(n)
+        if who:
+            print(f"{n}\tBROKEN — referenced by {', '.join(sorted(who))}, but the name breaks the store rule: 'strata-ctl key --show {n}' refuses it, so that provider 401s")
+        else:
+            print(f"{n}\tSTRAY + BROKEN — no declared provider references it, and the name breaks the store rule (a pre-rule mint: nothing can resolve it)")
+    elif who:
+        print(f"{n}\treferenced by: {', '.join(sorted(who))}")
+    else:
+        print(f"{n}\tSTRAY — no declared provider references it")
 for n in sorted(set(refs) - set(files)):
     who = ', '.join(sorted(refs[n]))
     # The mint suggestion must itself pass the store's name rule — a
     # pre-rule models.json can reference `--help`, and the census must not
-    # recommend a command that the same script now rejects. This pattern is
-    # the python mirror of key_name_ok above; change one, change both.
-    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", n):
+    # recommend a command that the same script now rejects.
+    if name_ok(n):
         print(f"{n}\tMISSING — referenced by {who} but no such file (strata-ctl key {n} mints it)")
     else:
         print(f"{n}\tMISSING — referenced by {who}; the name breaks the store rule, fix the apiKey in {models_json}")
 strays = [n for n in files if n not in refs]
-print(f"{len(files)} file(s), {len(strays)} stray, {len(set(refs) - set(files))} missing; store: {key_dir}")
+print(f"{len(files)} file(s), {len(strays)} stray, {len(set(refs) - set(files))} missing, "
+      f"{len(broken)} broken; store: {key_dir}")
 PYEOF
 }
 
