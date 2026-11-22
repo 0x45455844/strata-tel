@@ -26,12 +26,20 @@
 #                               when nothing is configured. This is the form a
 #                               client resolves its secret through (pi's
 #                               models.json apiKey: "!strata-ctl key --show …")
+#   strata-ctl key --list         census the store: every file and which
+#                               declared provider's apiKey resolves through
+#                               it. A file no provider names is printed STRAY.
 #   strata-ctl install-dir        print the folder the server runs from and the
 #                               run configs live in (one rule, for strata-up and
 #                               strata-update.sh: ask, do not re-derive it)
 #
 # PORT defaults to $STRATA_PORT, then 8080 (strata-up and strata-tel read
 # $PORT, default 8080 — the same split as the splash trio).
+#
+# A key name is <port> or <box>-<port> (a port number does not identify a
+# machine): letters, digits, '.', '-', '_', first character a letter or digit,
+# never '/'. The rule is enforced at the store itself, before any write —
+# `strata-ctl key --help` is an error, not a key file named "--help".
 #
 # Server identity (env vars):
 #   STRATA_HOME   the Strata install, default ~/.tools/strata
@@ -185,9 +193,19 @@ esac
 # generating form created a key file named `--show` (measured, the first time this
 # branch was tested — which is exactly why `--show` must never reach api_key_for).
 KEY_SHOW=""
-if [ "$cmd" = key ] && [ "${1:-}" = "--show" ]; then
-    KEY_SHOW=1
-    shift
+KEY_LIST=""
+if [ "$cmd" = key ]; then
+    case "${1:-}" in
+        --show) KEY_SHOW=1; shift ;;
+        --list)
+            KEY_LIST=1
+            shift
+            [ $# -eq 0 ] || {
+                echo "strata-ctl: key --list takes no PORT" >&2
+                exit 1
+            }
+            ;;
+    esac
 fi
 
 [ $# -le 1 ] || { echo "strata-ctl: $cmd takes at most a PORT" >&2; exit 1; }
@@ -196,13 +214,39 @@ fi
 LOG_FILE="$LOG_DIR/serve-${PORT}.log"
 PID_FILE="$LOG_DIR/serve-${PORT}.pid"
 KEY_DIR="$HOME/Library/Application Support/Strata/api-keys"
+MODELS_JSON="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/models.json"
 BASE_URL="http://127.0.0.1:${PORT}"
+
+# The one name rule of the key store. It cannot be "digits only": a port
+# number does not identify a machine, so `m2-8100`-style box-prefixed names are
+# legitimate (the splash mirror convention). What it must reject is any name
+# that escapes the directory or reads like a flag — `strata-ctl key --help`
+# minted a real secret named "--help", and `key ../outside` wrote one level UP,
+# out of the store. Both exited 0. Checked at the two places a key file is
+# touched, before any write, so a typo is an error instead of a parallel secret.
+key_name_ok() {
+    case "$1" in
+        [A-Za-z0-9]*) ;;      # must START with a letter/digit: kills '--help',
+        *) return 1 ;;        # '../x', '..', and the empty name
+    esac
+    case "$1" in
+        *[!A-Za-z0-9._-]*) return 1 ;;   # only these chars: kills '8100/x', 'a b'
+    esac
+    return 0
+}
+
+require_key_name() {
+    key_name_ok "$1" && return 0
+    echo "strata-ctl: '$1' is not a key name (use <port> or <box>-<port>: letters, digits, '.', '-', '_; no '/'; cannot start with '-')" >&2
+    return 1
+}
 
 # The server's API key: $STRATA_API_KEY if set, else a per-port key file,
 # generated once. We pass --api-key explicitly (instead of relying on the
 # server reading STRATA_API_KEY itself) so the key is always knowable via
 # `strata-ctl key`.
 api_key_for() {
+    require_key_name "$PORT" || exit 1
     if [ -n "${STRATA_API_KEY:-}" ]; then
         echo "$STRATA_API_KEY"
         return
@@ -772,9 +816,13 @@ do_up() {
     # The config is resolved from cwd by the server, so spawn from the install dir;
     # exec keeps $! the server's own pid. Exported STRATA_* / STRATA_METAL_*
     # vars ride through in the environment.
+    # Resolve the key BEFORE building argv: inside $( ) an api_key_for failure
+    # exits only the subshell, so the inline form would hand the engine an
+    # EMPTY --api-key and start the server anyway.
+    api_key=$(api_key_for) || return 1
     ( cd "$INSTALL_DIR" && exec nohup .venv/bin/python serve/server.py \
         --engine strata --config "$cfg_name" --port "$PORT" \
-        --api-key "$(api_key_for)" >>"$LOG_FILE" 2>&1 ) &
+        --api-key "$api_key" >>"$LOG_FILE" 2>&1 ) &
     server_pid=$!
     printf '%s\n' "$server_pid" >"$PID_FILE"
     printf 'waiting for ready (pid %s; log %s; stop with strata-ctl stop; a cold first load takes a few minutes) ' "$server_pid" "$LOG_FILE"
@@ -1139,7 +1187,15 @@ do_key() {
     # otherwise MINT a key the server was never given, and every request would 401
     # with what looks like a wrong password instead of an honest "nothing
     # configured here".
+    if [ -n "$KEY_LIST" ]; then
+        do_key_list
+        return
+    fi
     if [ -n "$KEY_SHOW" ]; then
+        # Same rule as the mint: `key --show --help` used to RESOLVE the
+        # nonsense name ("no key configured for :--help"), which reads to
+        # a client like a wrong password rather than a typo.
+        require_key_name "$PORT" || exit 1
         # $STRATA_API_KEY first, exactly as api_key_for reads it: a server
         # launched with that variable runs with it and ignores the file, so a
         # client that read the file there would be confidently wrong.
@@ -1156,6 +1212,62 @@ do_key() {
         return 0
     fi
     api_key_for
+}
+
+do_key_list() {
+    # Census of the store, so a stray is ANNOUNCED instead of trusted: every
+    # file, and which declared provider's apiKey resolves through it. The
+    # declarations are pi's models.json (the same file strata-up writes); a
+    # file no provider names is a secret somebody typo-minted, and a name a
+    # provider names with no file is the 401-shaped half of the same mistake.
+    python3 - "$KEY_DIR" "$MODELS_JSON" <<'PYEOF'
+import json, re, sys
+from pathlib import Path
+
+key_dir, models_json = Path(sys.argv[1]), Path(sys.argv[2]).expanduser()
+try:
+    providers = json.loads(models_json.read_text()).get("providers", {})
+except FileNotFoundError:
+    providers = {}
+except Exception as e:
+    print(f"strata-ctl: cannot read {models_json}: {e}", file=sys.stderr)
+    providers = {}
+# The whole `providers` value can be a non-dict too ("providers": "oops"),
+# which would raise on .items() and break the census's own always-exit-0
+# contract. A file pi itself cannot read is not the census's problem to fix;
+# it still has to ANSWER about the store.
+if not isinstance(providers, dict):
+    print(f"strata-ctl: {models_json} has no providers object", file=sys.stderr)
+    providers = {}
+
+# The reference form is fixed by strata-up: "!<path>/strata-ctl key --show <name>".
+# models.json is user-editable: a provider that is not a dict is a typo, and
+# the census ANSWERS about the store — a crash with a traceback would leave
+# the stray unannounced and the exit code non-zero.
+refs = {}
+for name, p in providers.items():
+    api = str(p.get("apiKey", "")) if isinstance(p, dict) else ""
+    m = re.search(r"strata-ctl\s+key\s+--show\s+(\S+)", api)
+    if m:
+        refs.setdefault(m.group(1), []).append(name)
+
+files = sorted(p.name for p in key_dir.iterdir() if p.is_file()) if key_dir.is_dir() else []
+for n in files:
+    who = refs.get(n)
+    print(f"{n}\t{'referenced by: ' + ', '.join(sorted(who)) if who else 'STRAY — no declared provider references it'}")
+for n in sorted(set(refs) - set(files)):
+    who = ', '.join(sorted(refs[n]))
+    # The mint suggestion must itself pass the store's name rule — a
+    # pre-rule models.json can reference `--help`, and the census must not
+    # recommend a command that the same script now rejects. This pattern is
+    # the python mirror of key_name_ok above; change one, change both.
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", n):
+        print(f"{n}\tMISSING — referenced by {who} but no such file (strata-ctl key {n} mints it)")
+    else:
+        print(f"{n}\tMISSING — referenced by {who}; the name breaks the store rule, fix the apiKey in {models_json}")
+strays = [n for n in files if n not in refs]
+print(f"{len(files)} file(s), {len(strays)} stray, {len(set(refs) - set(files))} missing; store: {key_dir}")
+PYEOF
 }
 
 case "$cmd" in

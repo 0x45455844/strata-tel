@@ -1,5 +1,5 @@
 <!-- budget: ≤ 300 lines / 20 KB — read whole by whoever sets up or catches up a Mac.
-     At 299 / 18.7 KB → ok (one line of headroom: what is added here is taken here).
+     At 300 / 18.9 KB → ok (at the line cap: what is added here is taken here).
      Check: ~/.pi/scripts/doc-budget -->
 
 # strata-tel
@@ -72,6 +72,7 @@ strata-ctl stop          # graceful stop: SIGINT -> TERM -> KILL
 strata-ctl restart       # stop + up
 strata-ctl logs          # tail the serve log
 strata-ctl key           # print the per-port API key
+strata-ctl key --list    # every key file and which provider references it
 strata-tel               # live dashboard: state, GPU working set, disk MB/s,
                          # conversation cache, tok/s sparklines
 strata-tel --once        # single snapshot
@@ -189,7 +190,7 @@ per-request fields (which win over all). So:
 | `~/Library/Logs/strata/serve-<port>.log` | server output |
 | `~/Library/Logs/strata/serve-<port>.pid` | pid, written by `up`, removed by `stop` |
 | `~/Library/Logs/strata/build-<ts>.log` | `strata-update.sh`'s engine + encoder compile log |
-| `~/Library/Application Support/Strata/api-keys/<port>` | per-port API key (generated once, `strata-ctl key`) |
+| `~/Library/Application Support/Strata/api-keys/<name>` | per-port API key (generated once, `strata-ctl key`). A name is `<port>` or `<box>-<port>`, never `/`; `key --list` censuses the store against models.json |
 | `~/.pi/agent/models.json` | the `Strata` provider entry + API key, maintained by `strata-up` (first edit keeps a `.bak`) |
 | `~/.tools/strata/` | the Strata install. Since Strata 0.2.16 the **Terminal** lives in `terminal/` (its `.venv`, `serve/`, and the `strata-<tag>.json` / `strata-<tag>.shared-settings.json` files) and the **engine's sources and build folders** in `engine/` (`engine/build-metal/strata`, `engine/build-vision/bin/strata-vision`). Before 0.2.16 all of it sat at the root; `strata-ctl install-dir` answers which. |
 | `~/Weights/strata/` | the first model's data folder (packs, repacks, MTP, GGUF shards) |
