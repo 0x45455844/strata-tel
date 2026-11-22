@@ -492,7 +492,8 @@ try:
                 raise SystemExit(
                     f"both '{provider_name}' and '{key}' are declared and neither is a "
                     f"loopback engine on :{port}; refusing to overwrite either. "
-                    f"models.json was left alone.")
+                    f"Rename or delete one of them (or point one at this port) and "
+                    f"relaunch — models.json was left alone.")
             print(f"warning: the declared entry '{provider_name}' is not this port's engine "
                   f"({clash.get('baseUrl', 'no baseUrl')}); adding '{key}' instead "
                   f"(no clobbering an entry this launch does not own)", file=sys.stderr)

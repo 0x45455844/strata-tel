@@ -78,9 +78,11 @@ json.dump({'providers':$2}, open(sys.argv[1],'w'), indent=2)" "$1"
 # replaces a probed provider's whole model list, so a number written here is read
 # only before the first probe. pi's compaction is driven by the model's window:
 # too small and the session compacts early, too big and it dies on a
-# context-length error. The re-point path finds its row by provider, not by
-# origin, so the rule it obeys is the origin-free one: never state the window, neither on a loopback row (the probe owns it) nor on a remote one
-# (its author does).
+# context-length error. The re-point path finds its row by LOOPBACK HOST and port
+# (case 7), so loopback rows are the only rows it can reach at all — and the rule
+# it obeys is the origin-free one anyway: never state a window. A row that
+# already carries one was typed by its author, and this script has no business
+# with it whichever machine the row points at.
 #
 # THE GATE for roadmap G1c: `CTX=128k strata-up` still dials the engine — the
 # `--max-context` write and the ctx-drift notes are strata-up's job — but the row
