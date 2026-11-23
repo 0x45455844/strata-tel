@@ -1,13 +1,13 @@
 #!/bin/sh
 # strata-update.sh — move ~/.tools/strata onto a newer Strata, rebuild the Mac
-# engines, and serve again.
+# engines, and move the baseline branch.
 #
 # In order: refuse while an engine is resident; tag the commit being left; check out
 # the target ref; build terminal/.venv (0.2.16 moved the Terminal into terminal/) and
 # install its packages; move the run configs there and re-path the layout inside them;
 # compile the Metal engine and the image encoder with upstream's own builder through
-# strata-build; smoke the two binaries; move the baseline branch; start the server
-# again with strata-ctl up.
+# strata-build; smoke the two binaries; move the baseline branch; stop. Serving is
+# `strata-ctl up $PORT`, run when you want it; `--up` chains it onto the end.
 #
 # RUN IT AFTER QUITTING PI, with `strata-ctl stop` already done. The engine answering
 # this session is the one being replaced, and the server lazy-imports serve/*.py and
@@ -19,7 +19,7 @@
 #   strata-update.sh --dry-run              print the plan, change nothing
 #   strata-update.sh --force                stop a running server/engine first, and
 #                                           accept a target at or behind the live tree
-#   strata-update.sh --no-up                stop after the build; you start it yourself
+#   strata-update.sh --up                   chain the start at the end (rollback serves)
 #   strata-update.sh --rollback [REF]       go back to REF (default: the newest
 #                                           pre-* tag this script made) and serve
 #
@@ -49,20 +49,22 @@ BUILD_LOG="$LOG_DIR/build-$TS.log"
 RUN_MODE=update
 DRY=0
 FORCE=0
-DO_UP=1
+DO_UP=0
 ROLLBACK_REF=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --dry-run)  DRY=1 ;;
         --force)    FORCE=1 ;;
-        --no-up)    DO_UP=0 ;;
+        --up)       DO_UP=1 ;;
         --rollback) RUN_MODE=rollback ;;
         --ref)
             shift
             [ $# -gt 0 ] && [ -n "$1" ] || { echo "strata-update: --ref needs a value (--ref catchup/0.2.16)"; exit 2; }
             TARGET=$1 ;;
         -h|--help)  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        # a flag that is not one of the above must not become the target ref
+        -*) echo "strata-update: unknown flag $1 (--help lists them)"; exit 2 ;;
         *)  if [ "$RUN_MODE" = rollback ] && [ -z "$ROLLBACK_REF" ]; then ROLLBACK_REF=$1
             else TARGET=$1; fi ;;
     esac
@@ -322,23 +324,25 @@ fi
 log "Smoke test"
 if [ "$DRY" = 1 ]; then
     echo "  $ENGINE_EXE --version   (expected: $WANT)"
-    echo "  $VISION_EXE --help"
+    echo "  $VISION_EXE --version"
 else
     VER=$("$ENGINE_EXE" --version 2>&1 | head -1)
     echo "  $VER"
     if [ -n "$WANT" ] && ! printf '%s' "$VER" | grep -q "$WANT"; then
         echo "  expected engine $WANT (engine/CMakeLists.txt), got: $VER"; exit 1
     fi
-    "$VISION_EXE" --help >/dev/null 2>&1 || { echo "  the image encoder does not run: $VISION_EXE"; exit 1; }
-    echo "  engine and encoder answer; the model itself is loaded by the start below"
+    # --version, not --help: strata_vision.cpp knows --version and answers 2 for anything else, so a --help probe
+    # fails on a perfectly good encoder and stops the update before the baseline move
+    "$VISION_EXE" --version >/dev/null 2>&1 || { echo "  the image encoder does not run: $VISION_EXE"; exit 1; }
+    echo "  engine and encoder answer; the model is loaded by the start, which is a step of its own"
 fi
 
 # ---- 8. the baseline --------------------------------------------------------
 # The merged branch becomes the baseline, and this is the point where it is earned: the
-# build and the smoke test have passed, so a failure below is a start failure, not a bad
-# tree. `next` is where the next catch-up worktree is seeded from, so leave it on the tree
-# that is now live. Fast-forward only, and only for a catchup/* branch - a sha or tag
-# checkout moves nothing.
+# build and the smoke test have passed, so a failure in a chained start (--up) is a start
+# failure, not a bad tree. `next` is where the next catch-up worktree is seeded from, so
+# leave it on the tree that is now live. Fast-forward only, and only for a catchup/*
+# branch - a sha or tag checkout moves nothing.
 log "Baseline"
 case "$TARGET" in
     catchup/*)
@@ -354,9 +358,13 @@ case "$TARGET" in
         fi ;;
 esac
 
-# ---- 9. serve again ---------------------------------------------------------
+# ---- 9. serve again, only when asked ----------------------------------------
+# Not the default: the build is the long part and the start is the part that loads a
+# model into RAM, so they are two decisions, and this box usually wants the second one
+# made after pi is back. Rollback serves unconditionally, above: there the point of the
+# command is to be answering again.
 if [ "$DO_UP" = 0 ]; then
-    log "Done; not starting (--no-up)"
+    log "Done: cut over, built, and not started"
     echo "  when you want it: $CTL up $PORT   then   $CTL status $PORT"
     exit 0
 fi
