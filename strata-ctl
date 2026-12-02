@@ -367,7 +367,7 @@ resolve_config() {
             # resolve to ONE config — a missing tag or a tag outside the matches is
             # a refusal, not a guess.
             tag=""
-            if [ -n "$STRATA_MODEL" ] && [ -f "$INSTALL_DIR/strata-${STRATA_MODEL}.json" ]; then
+            if [ -n "$STRATA_MODEL" ]; then
                 tag="strata-${STRATA_MODEL}.json"
                 if printf '%s\n' "$matches" | grep -qxF -- "$tag"; then
                     from_model="$tag"
@@ -376,7 +376,7 @@ resolve_config() {
             if [ -z "$from_model" ]; then
                 echo "strata-ctl: MODEL=$MODEL is served by ${count} run configs — which weights to load is yours to say" >&2
                 printf '%s\n' "$matches" | sed 's/^/  /' >&2
-                echo "  unset MODEL, or set STRATA_MODEL to the config you mean" >&2
+                echo "  unset MODEL (and use STRATA_MODEL), or set STRATA_MODEL to the config you mean" >&2
                 return 1
             fi
         else

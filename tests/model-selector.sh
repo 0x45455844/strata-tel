@@ -151,6 +151,11 @@ refuses "served by 2 run configs" env STRATA_HOME="$dup" MODEL=dup-model
     && ok "the tag disambiguates among the MODEL matches" \
     || bad "the tag did not disambiguate" "$(resolved env STRATA_HOME="$dup" MODEL=dup-model STRATA_MODEL=aaa-pack)"
 
+# 9c. a tag whose config serves a different model is outside the matches — the
+#     refusal must still fire, not pin the wrong config.
+printf '{"model_name": "other-model"}\n' > "$dup/terminal/strata-ccc-pack.json"
+refuses "served by 2 run configs" env STRATA_HOME="$dup" MODEL=dup-model STRATA_MODEL=ccc-pack
+
 # 10. a STRATA_HOME carrying a space still resolves — paths are read line-wise,
 #     never word-split.
 sp="$t/my strata"
