@@ -146,6 +146,11 @@ printf '{"model_name": "dup-model"}\n' > "$dup/terminal/strata-aaa-pack.json"
 printf '{"model_name": "dup-model"}\n' > "$dup/terminal/strata-bbb-pack.json"
 refuses "served by 2 run configs" env STRATA_HOME="$dup" MODEL=dup-model
 
+# 9b. both set with a multi-match: the tag pins the answer among the MODEL matches.
+[ "$(resolved env STRATA_HOME="$dup" MODEL=dup-model STRATA_MODEL=aaa-pack)" = "strata-aaa-pack.json" ] \
+    && ok "the tag disambiguates among the MODEL matches" \
+    || bad "the tag did not disambiguate" "$(resolved env STRATA_HOME="$dup" MODEL=dup-model STRATA_MODEL=aaa-pack)"
+
 # 10. a STRATA_HOME carrying a space still resolves — paths are read line-wise,
 #     never word-split.
 sp="$t/my strata"

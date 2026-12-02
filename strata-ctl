@@ -321,8 +321,8 @@ except Exception:
 }
 
 # Every run config this install can serve, as `<file>\t<model_name>` lines — the
-# refusal's list and the id lookup read the same table, so neither can name a config
-# the other would not find.
+# refusal's list renders through the same list the id lookup iterates, so neither can
+# name a config the other would not find.
 config_table() {
     list_configs | sort | while IFS= read -r f; do
         printf '%s\t%s\n' "${f##*/}" "$(config_model_name "$f")"
@@ -345,6 +345,14 @@ config_for_model() {
 # neither, the single strata-*.json in the install dir is used.
 resolve_config() {
     from_model=""
+    # The tag is checked first: a missing tag names no weights, and calling that
+    # a weights mismatch sends the user to unset a selector that is the only one
+    # that could be right.
+    if [ -n "$STRATA_MODEL" ] && [ ! -f "$INSTALL_DIR/strata-${STRATA_MODEL}.json" ]; then
+        echo "strata-ctl: no config $INSTALL_DIR/strata-${STRATA_MODEL}.json (STRATA_MODEL=$STRATA_MODEL)" >&2
+        echo "  the config tag is the file's stem minus 'strata-' (see: ls $INSTALL_DIR/strata-*.json)" >&2
+        return 1
+    fi
     if [ -n "$MODEL" ]; then
         matches=$(config_for_model "$MODEL")
         count=$(printf '%s\n' "$matches" | grep -c . 2>/dev/null || true)
@@ -355,20 +363,25 @@ resolve_config() {
             return 1
         fi
         if [ "${count:-0}" -gt 1 ]; then
-            echo "strata-ctl: MODEL=$MODEL is served by ${count} run configs — which weights to load is yours to say" >&2
-            printf '%s\n' "$matches" | sed 's/^/  /' >&2
-            echo "  unset MODEL (and use STRATA_MODEL), or set STRATA_MODEL to the one you mean" >&2
-            return 1
+            # Both set: the tag pins the answer. The contract is that both selectors
+            # resolve to ONE config — a missing tag or a tag outside the matches is
+            # a refusal, not a guess.
+            tag=""
+            if [ -n "$STRATA_MODEL" ] && [ -f "$INSTALL_DIR/strata-${STRATA_MODEL}.json" ]; then
+                tag="strata-${STRATA_MODEL}.json"
+                if printf '%s\n' "$matches" | grep -qxF -- "$tag"; then
+                    from_model="$tag"
+                fi
+            fi
+            if [ -z "$from_model" ]; then
+                echo "strata-ctl: MODEL=$MODEL is served by ${count} run configs — which weights to load is yours to say" >&2
+                printf '%s\n' "$matches" | sed 's/^/  /' >&2
+                echo "  unset MODEL, or set STRATA_MODEL to the config you mean" >&2
+                return 1
+            fi
+        else
+            from_model="$matches"
         fi
-        from_model="$matches"
-    fi
-    # The tag is checked before the mismatch: a missing tag names no weights, and
-    # calling that "different weights" sends the user to unset a selector that is
-    # the only one that could be right.
-    if [ -n "$STRATA_MODEL" ] && [ ! -f "$INSTALL_DIR/strata-${STRATA_MODEL}.json" ]; then
-        echo "strata-ctl: no config $INSTALL_DIR/strata-${STRATA_MODEL}.json (STRATA_MODEL=$STRATA_MODEL)" >&2
-        echo "  the config tag is the file's stem minus 'strata-' (see: ls $INSTALL_DIR/strata-*.json)" >&2
-        return 1
     fi
     if [ -n "$STRATA_MODEL" ] && [ -n "$from_model" ] &&
        [ "$from_model" != "strata-${STRATA_MODEL}.json" ]; then
@@ -381,13 +394,7 @@ resolve_config() {
         return 0
     fi
     if [ -n "$STRATA_MODEL" ]; then
-        cfg="strata-${STRATA_MODEL}.json"
-        [ -f "$INSTALL_DIR/$cfg" ] || {
-            echo "strata-ctl: no config $INSTALL_DIR/$cfg (STRATA_MODEL=$STRATA_MODEL)" >&2
-            echo "  the config tag is the file's stem minus 'strata-' (see: ls $INSTALL_DIR/strata-*.json)" >&2
-            return 1
-        }
-        echo "$cfg"
+        echo "strata-${STRATA_MODEL}.json"
         return 0
     fi
     found=$(list_configs | sort)
