@@ -45,9 +45,16 @@
 #   STRATA_HOME   the Strata install, default ~/.tools/strata
 #   STRATA_MODEL  the run config tag; the config is <install-dir>/strata-<tag>.json
 #                 (setup.sh writes strata-<family-tag>-<pack>.json, e.g.
-#                 strata-unsloth-ud-q4_k_xl.json). Unset: the single strata-*.json
-#                 config in the install dir is used, so one installed model needs
-#                 nothing set.
+#                 strata-unsloth-ud-q4_k_xl.json).
+#   MODEL         the model ID the port must answer with — the id the caller declared
+#                 (e.g. qwen3.8-flash-next-unsloth-ud-q4_k_xl), not this install's
+#                 tag. Resolved through each run config's own `model_name`, so a
+#                 caller that knows only ids still selects the weights it means.
+#   Neither set: the single strata-*.json config in the install dir is used, so one
+#                 installed model needs nothing. Several configs and neither set is a
+#                 refusal, not a guess — which model to load is the caller's decision.
+#   Both set: they must resolve to one config, or the ctl refuses. A tag and an id
+#                 naming different weights is a server that answers neither.
 #
 # Since Strata 0.2.16 the install dir is $STRATA_HOME/terminal: that release moved
 # serve/, strata_control/, .venv and the run configs into terminal/ and the engine's
@@ -153,6 +160,7 @@ LOG_DIR="$HOME/Library/Logs/strata"
 
 STRATA_HOME="${STRATA_HOME:-$HOME/.tools/strata}"
 STRATA_MODEL="${STRATA_MODEL:-}"
+MODEL="${MODEL:-}"
 
 # The Terminal's folder: 0.2.16 moved serve/, strata_control/, .venv and the run
 # configs into $STRATA_HOME/terminal, and an install made before it has them at the
@@ -301,9 +309,56 @@ list_configs() {
     done
 }
 
-# The run config's base name (strata-<tag>.json), or die. $STRATA_MODEL wins;
-# otherwise the single strata-*.json in the install dir is used.
+# The model ID a run config serves, read from its own `model_name`; empty when the
+# config names none. That key is what the server answers on /v1/models, so it is the
+# one string in the config a caller can compare against a live port.
+config_model_name() {
+    python3 -c 'import json,sys
+try:
+    print(json.load(open(sys.argv[1])).get("model_name") or "")
+except Exception:
+    print("")' "$1" 2>/dev/null
+}
+
+# Every run config this install can serve, as `<file>\t<model_name>` lines — the
+# refusal's list and the id lookup read the same table, so neither can name a config
+# the other would not find.
+config_table() {
+    for f in $(list_configs | sort); do
+        printf '%s\t%s\n' "${f##*/}" "$(config_model_name "$f")"
+    done
+}
+
+# The config whose `model_name` is exactly $1, printed as its file name.
+config_for_model() {
+    config_table | awk -F'\t' -v m="$1" '$2 == m { print $1; found = 1; exit }
+        END { exit found ? 0 : 1 }'
+}
+
+# The run config's base name (strata-<tag>.json), or die. $MODEL names the weights by
+# ID and is resolved through the config; $STRATA_MODEL names the tag directly; with
+# neither, the single strata-*.json in the install dir is used.
 resolve_config() {
+    from_model=""
+    if [ -n "$MODEL" ]; then
+        from_model=$(config_for_model "$MODEL")
+        if [ -z "$from_model" ]; then
+            echo "strata-ctl: no run config in $INSTALL_DIR serves MODEL=$MODEL" >&2
+            echo "  this install serves (config <TAB> model ID):" >&2
+            config_table | sed 's/^/  /' >&2
+            return 1
+        fi
+    fi
+    if [ -n "$STRATA_MODEL" ] && [ -n "$from_model" ] &&
+       [ "$from_model" != "strata-${STRATA_MODEL}.json" ]; then
+        echo "strata-ctl: STRATA_MODEL=$STRATA_MODEL and MODEL=$MODEL name different weights" >&2
+        echo "  MODEL resolves to $from_model; unset one of them." >&2
+        return 1
+    fi
+    if [ -n "$from_model" ] && [ -z "$STRATA_MODEL" ]; then
+        echo "$from_model"
+        return 0
+    fi
     if [ -n "$STRATA_MODEL" ]; then
         cfg="strata-${STRATA_MODEL}.json"
         [ -f "$INSTALL_DIR/$cfg" ] || {
