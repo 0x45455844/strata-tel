@@ -71,8 +71,13 @@ bad() { printf '  FAIL %s\n' "$1"; printf '%s\n' "$2" | sed 's/^/         | /'; 
 # empty. `status` prints the full path; the tag is what this gate is about.
 resolved() {
     "$@" "$ctl" status "$port" 2>/dev/null | awk '
-        /^config / { n = split($2, p, "/"); print p[n]; found = 1 }
-        END { exit found ? 0 : 1 }'
+        /^config / { line = $0 }
+        END {
+            if (line == "") exit 1
+            sub(/^config /, "", line)
+            n = split(line, p, "/")
+            print p[n]
+        }'
 }
 
 # refuses <needle> <env assignments...> — `up` fails, naming the needle.
@@ -131,6 +136,42 @@ refuses "serves MODEL=model-ccc" env MODEL=model-ccc
 printf '{"model_name": "model-ddd"}\n' > "$install/strata-ddd-pack.shared-settings.json"
 printf '{"model_name": "model-ddd"}\n' > "$install/strata-eee-pack.json.bak"
 refuses "serves MODEL=model-ddd" env MODEL=model-ddd
+
+# 9. two configs serving the same ID refuse the ID lookup — which weights to load
+#    is the caller's decision, never sort order.
+dup="$t/strata-dup"
+mkdir -p "$dup/terminal/serve"
+: > "$dup/terminal/serve/server.py"
+printf '{"model_name": "dup-model"}\n' > "$dup/terminal/strata-aaa-pack.json"
+printf '{"model_name": "dup-model"}\n' > "$dup/terminal/strata-bbb-pack.json"
+refuses "served by 2 run configs" env STRATA_HOME="$dup" MODEL=dup-model
+
+# 10. a STRATA_HOME carrying a space still resolves — paths are read line-wise,
+#     never word-split.
+sp="$t/my strata"
+mkdir -p "$sp/terminal/serve"
+: > "$sp/terminal/serve/server.py"
+printf '{"model_name": "model-aaa"}\n' > "$sp/terminal/strata-aaa-pack.json"
+[ "$(resolved env STRATA_HOME="$sp" MODEL=model-aaa)" = "strata-aaa-pack.json" ] \
+    && ok "a STRATA_HOME with a space still resolves" \
+    || bad "a STRATA_HOME with a space refused" "$(resolved env STRATA_HOME="$sp" MODEL=model-aaa)"
+
+# 11. a missing STRATA_MODEL tag names the tag's own problem, not a weights mismatch:
+#     a nonexistent tag names no weights at all, and the mismatch text sends the user
+#     looking at the wrong selector.
+refuses "no config" env STRATA_MODEL=ghost-pack MODEL=model-aaa
+
+# 12. a model_name carrying a backslash or a tab matches exactly — the comparison is
+#     the shell's, never the tab-split table's.
+printf '{"model_name": "a\\\\b"}\n' > "$install/strata-tab-pack.json"
+[ "$(resolved env MODEL="a\b")" = "strata-tab-pack.json" ] \
+    && ok "a model_name carrying a backslash still matches" \
+    || bad "a backslash mismatch" "$(resolved env MODEL="a\b")"
+TAB=$(printf '\t')
+printf '{"model_name": "a\\tb"}\n' > "$install/strata-tab2-pack.json"
+[ "$(resolved env MODEL="a${TAB}b")" = "strata-tab2-pack.json" ] \
+    && ok "a model_name carrying a tab still matches exactly" \
+    || bad "a tab mismatch" "$(resolved env MODEL="a${TAB}b")"
 
 [ "$fails" = 0 ] || { echo "FAILED: $fails"; exit 1; }
 echo "ALL PASS"
