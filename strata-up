@@ -117,8 +117,10 @@ INSTALL_DIR=$("$STRATA_CTL_DIR/strata-ctl" install-dir) \
 # — a live engine that cannot be read is not an idle one.
 STRATA_KEY=$("$STRATA_CTL_DIR/strata-ctl" key --show "$PORT") || key_rc=$?
 # The verdict reads the key STRING, not the environment: `--show` folds
-# $STRATA_API_KEY in itself, so an empty string is the one honest sign that this
-# client holds nothing to authenticate with, whatever the read failed on.
+# $STRATA_API_KEY in itself, so an empty string is the sign that this client holds
+# nothing to send. The one way to hold a key and still read empty is a name the
+# store rejects — and a rejected name is not a socket an engine could be live on,
+# so no refusal can fire on it.
 KEY_MISSING=""
 if [ "${key_rc:-0}" -ne 0 ] && [ -z "$STRATA_KEY" ]; then
     KEY_MISSING=1

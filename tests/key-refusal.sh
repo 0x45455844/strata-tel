@@ -14,7 +14,7 @@
 # not see. So: read with `key --show`, answer `refused` as its own verdict, and
 # show no verb that acts on the engine.
 #
-# Three behaviours are pinned together:
+# Four behaviours are pinned together:
 #
 #   * engine live + key file absent -> the launch answers `refused`, exits
 #     non-zero, and its output names no restart verb — and it sends no
