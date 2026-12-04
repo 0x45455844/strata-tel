@@ -116,8 +116,11 @@ INSTALL_DIR=$("$STRATA_CTL_DIR/strata-ctl" install-dir) \
 # missing key file is not fatal here: the refusal check below answers `refused`
 # — a live engine that cannot be read is not an idle one.
 STRATA_KEY=$("$STRATA_CTL_DIR/strata-ctl" key --show "$PORT") || key_rc=$?
+# The verdict reads the key STRING, not the environment: `--show` folds
+# $STRATA_API_KEY in itself, so an empty string is the one honest sign that this
+# client holds nothing to authenticate with, whatever the read failed on.
 KEY_MISSING=""
-if [ "${key_rc:-0}" -ne 0 ] && [ -z "${STRATA_API_KEY:-}" ]; then
+if [ "${key_rc:-0}" -ne 0 ] && [ -z "$STRATA_KEY" ]; then
     KEY_MISSING=1
 fi
 

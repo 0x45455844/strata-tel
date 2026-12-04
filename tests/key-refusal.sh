@@ -17,7 +17,12 @@
 # Three behaviours are pinned together:
 #
 #   * engine live + key file absent -> the launch answers `refused`, exits
-#     non-zero, and its output names no restart verb;
+#     non-zero, and its output names no restart verb — and it sends no
+#     authenticated probe with a key it does not hold (the engine logs every
+#     request it refuses, so a guessed empty bearer would show up there);
+#   * silence keeps its OWN answer: nothing on the port is not a refusal, so
+#     `refused` names the refused probe rather than anything unreadable (and a
+#     keyless launch on a quiet box still mints nothing);
 #   * the read mints NOTHING — no key file appears in the store afterwards
 #     (the positive half: `strata-ctl up` for a server it starts still mints,
 #     and that is the launcher's own act, out of this fixture's reach);
@@ -31,11 +36,12 @@
 #     npm test                      # every suite in this repo
 #     sh tests/key-refusal.sh       # just this one; exits 0 and prints "ALL PASS"
 #
-# No real engine is started: a python stand-in answers /health unauthenticated
-# and 401s every authenticated route unless the request's bearer matches its
-# keyring file (re-read per request). Everything runs against a throwaway HOME,
-# PI_CODING_AGENT_DIR and STRATA_HOME, and the real strata-ctl is the reader
-# under test — its own launch guard (no $STRATA_HOME) is what stops any start.
+# No real engine is started: a python stand-in answers /health unauthenticated,
+# serves the authenticated routes only to a bearer matching its keyring file
+# (re-read per request), and logs every request it refuses. Everything runs
+# against a throwaway HOME, PI_CODING_AGENT_DIR and STRATA_HOME, and the real
+# strata-ctl is the reader under test — its own launch guard (no $STRATA_HOME)
+# is what stops any start.
 
 set -u
 
@@ -43,7 +49,10 @@ repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 up="$repo/strata-up"
 
 t=$(mktemp -d "${TMPDIR:-/tmp}/strata-key-refusal.XXXXXX") || exit 1
-cleanup() { rm -rf "$t"; }
+cleanup() {
+    kill "${engine_pid:-}" 2>/dev/null
+    rm -rf "$t"
+}
 trap cleanup EXIT INT TERM
 
 export HOME="$t/home"
@@ -95,6 +104,14 @@ class H(http.server.BaseHTTPRequestHandler):
             if self.path == "/status":
                 return self._reply(200, '{"busy":false,"queued":0}')
             return self._reply(200, '{}')
+        # Every REFUSED request is recorded, so a test can tell "the client probed
+        # and was refused" apart from "the client never probed" — a verdict earned
+        # by silence about nothing is not a verdict.
+        try:
+            with open(sys.argv[3], "a") as seen:
+                seen.write(f"{self.path} {auth}\n")
+        except OSError:
+            pass
         return self._reply(401, '{"error":{"message":"Invalid API key"}}')
 
     def log_message(self, *a):
@@ -103,7 +120,7 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
 
-python3 "$t/engine.py" "$port" "$keyring" >/dev/null 2>&1 &
+python3 "$t/engine.py" "$port" "$keyring" "$t/seen" >/dev/null 2>&1 &
 engine_pid=$!
 i=0
 until curl -sf -m 1 "http://127.0.0.1:$port/health" >/dev/null 2>&1; do
@@ -135,10 +152,13 @@ if [ -e "$t/pi/models.json" ]; then
 else
     ok "nothing was written to models.json on the refused path"
 fi
-if [ -s "$keyring" ]; then
-    bad "the engine received a probe key it was never handed" "$(cat "$keyring")"
+# What the refusal must NOT do is guess: with no key in hand the launch stops at
+# the unauthenticated liveness read, so the engine sees no authenticated attempt
+# at all. A probe with an empty bearer would land here too and read the same.
+if [ -s "$t/seen" ]; then
+    bad "the launch probed with a key it does not hold" "$(cat "$t/seen")"
 else
-    ok "the engine was never probed with a struck key (keyring untouched)"
+    ok "no authenticated probe was attempted without a key"
 fi
 
 echo "== the read is fixed, not the verdict: with the key present, adoption runs =="
@@ -158,6 +178,27 @@ case "$out" in
     *) bad "the adoption path did not run with a readable engine" "$out" ;;
 esac
 case "$out" in *refused*) bad "the readable engine still reads as refused" "$out";; *) ok "refused is specific to the missing key";; esac
+
+echo "== silence is its own answer: nothing on the port is NOT a refusal =="
+# The other half of "distinctly": a keyless client facing an empty port must not
+# reach the refusal verdict, or `refused` is just a second word for "nothing I can
+# read" and the row's whole claim is unmade. Dead port, still no key file.
+silent_port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()') || exit 1
+out=$(PORT="$silent_port" sh "$up" </dev/null >"$t/c.out" 2>&1); rc=$?
+out=$(cat "$t/c.out")
+if [ $rc -eq 0 ]; then
+    bad "the launch exited 0 with no engine and no key" "$out"
+fi
+case "$out" in
+    *refused*) bad "an empty port read as refused — the verdict is not distinct from silence" "$out" ;;
+    *"answers nothing"*) ok 'an empty port answers with its own verdict, not refused' ;;
+    *) bad "the empty port took neither verdict" "$out" ;;
+esac
+if [ -e "$KEYS/$silent_port" ]; then
+    bad "a keyless launch minted on a quiet box ($KEYS/$silent_port exists)" "$out"
+else
+    ok "a keyless launch on a quiet box minted nothing either"
+fi
 
 echo
 if [ $fails -ne 0 ]; then
