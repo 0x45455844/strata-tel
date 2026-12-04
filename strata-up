@@ -53,7 +53,13 @@
 # models.json holds a REFERENCE to it — `!$HOME/.local/bin/strata-ctl key --show
 # <port>`, resolved by pi on every request — so there is one secret and no copy
 # that can go stale. `key --show` never generates: a client that resolves its
-# secret on every launch must not mint a key the server was never handed.
+# secret on every launch must not mint a key the server was never handed. This
+# launcher reads with `--show` and never mints — minting belongs to the launch
+# (strata-ctl up hands the server the key it struck).
+#
+# A live engine with no key file is answered `refused`, not silence: the probe
+# cannot authenticate, so the launch stops and says so, and shows no switch
+# verb. A server that answers but cannot be read is not a server that is idle.
 #
 # One provider, one model, no swap mid-session: the model is chosen once, here,
 # and the provider in models.json ends up holding exactly that one model, so pi
@@ -101,10 +107,19 @@ MODELS_JSON="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/models.json"
 INSTALL_DIR=$("$STRATA_CTL_DIR/strata-ctl" install-dir) \
     || die "cannot resolve the install dir under $STRATA_HOME (strata-ctl install-dir failed)"
 
-# The per-port server key (strata-ctl generates it when missing). Read before
-# the model is picked: "which model?" is answered from the live server when
-# nobody is watching, and that probe is authenticated.
-STRATA_KEY=$("$STRATA_CTL_DIR/strata-ctl" key "$PORT") || die "failed to read strata api key"
+# The per-port server key, read BEFORE the model is picked: "which model?" is
+# answered from the live server when nobody is watching, and that probe is
+# authenticated. `key --show` never mints — minting belongs to the launch
+# (strata-ctl up hands the server the key it struck), and a reader that created
+# a secret could only ever guess at the live server: the key it struck was
+# never handed to the engine, so every probe 401'd and read as silence. A
+# missing key file is not fatal here: the refusal check below answers `refused`
+# — a live engine that cannot be read is not an idle one.
+STRATA_KEY=$("$STRATA_CTL_DIR/strata-ctl" key --show "$PORT") || key_rc=$?
+KEY_MISSING=""
+if [ "${key_rc:-0}" -ne 0 ] && [ -z "${STRATA_API_KEY:-}" ]; then
+    KEY_MISSING=1
+fi
 
 # What goes into models.json is the REFERENCE, not the copy above. The copy is
 # still needed here — the probes below are authenticated, and they run before pi
@@ -172,6 +187,18 @@ PY
 # /health answers without auth as soon as the process is up — including while
 # the engine is still mapping the pack, when /v1/models has no id to report yet.
 live_ready() { curl -sf -m 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; }
+
+# Refused is not silent. An engine that answers /health while this client holds
+# no key is up, serving, and unreadable: every authenticated probe 401s, so the
+# model and the context cannot be checked, and a switch decided on "the probe
+# said nothing" would kill a live engine mid-turn. The minting reader used to
+# make this state unreachable — it struck a key the server was never handed,
+# so a refusal looked exactly like an empty port. Stop, name the verdict, and
+# offer no verb that acts on the engine: making it ours to manage is the
+# operator's act (strata-ctl stop), not this launch's.
+if [ -n "$KEY_MISSING" ] && live_ready; then
+    die ":$PORT answered but this client has no key — refused, not silent. No model is read and no switch is offered. The key file is not in the store (strata-ctl key --list): restore it, or stop that engine (strata-ctl stop $PORT) and launch again — up mints the key only for a server it starts itself."
+fi
 
 if [ -z "$STRATA_MODEL" ]; then
     table=$(config_table)
