@@ -294,11 +294,14 @@ fi
 log "Build (log: $BUILD_LOG)"
 ENGINE_EXE="$ENGINE_DIR/build-metal/strata"
 VISION_EXE="$ENGINE_DIR/build-vision/bin/strata-vision"
-# The version the tree being built declares, read from the ref rather than the working
-# tree so --dry-run answers for the tree it would move to (engine/CMakeLists.txt since
-# 0.2.16, the root one before it).
-WANT=$(git show "$TARGET:engine/CMakeLists.txt" 2>/dev/null | sed -n 's/^project(strata VERSION \([0-9.]*\).*/\1/p' | head -1)
-[ -n "$WANT" ] || WANT=$(git show "$TARGET:CMakeLists.txt" 2>/dev/null | sed -n 's/^project(strata VERSION \([0-9.]*\).*/\1/p' | head -1)
+# The version the binary answers, read from the ref rather than the working tree so
+# --dry-run answers for the tree it would move to. Since upstream 0c2f2afdc the Metal
+# engine prints the Mac package version compiled in from STRATA_VERSION in the metal
+# CMakeLists (engine/metal/ since 0.2.16, metal/ before) — pinned by upstream's own
+# test_tui2_023_versions — NOT the product's project(strata VERSION ...), which tracks
+# Control and never matched the metal binary's text.
+WANT=$(git show "$TARGET:engine/metal/CMakeLists.txt" 2>/dev/null | sed -n 's/.*STRATA_VERSION="\([^"]*\)".*/\1/p' | head -1)
+[ -n "$WANT" ] || WANT=$(git show "$TARGET:metal/CMakeLists.txt" 2>/dev/null | sed -n 's/.*STRATA_VERSION="\([^"]*\)".*/\1/p' | head -1)
 if [ "$DRY" = 1 ]; then
     echo "  $VENV/bin/python $SELF_DIR/strata-build --root $REPO    # engine + encoder, expected engine $WANT"
 elif [ -f "$SELF_DIR/strata-build" ]; then
@@ -329,7 +332,7 @@ else
     VER=$("$ENGINE_EXE" --version 2>&1 | head -1)
     echo "  $VER"
     if [ -n "$WANT" ] && ! printf '%s' "$VER" | grep -q "$WANT"; then
-        echo "  expected engine $WANT (engine/CMakeLists.txt), got: $VER"; exit 1
+        echo "  expected engine $WANT (STRATA_VERSION in the metal CMakeLists), got: $VER"; exit 1
     fi
     # --version, not --help: strata_vision.cpp knows --version and answers 2 for anything else, so a --help probe
     # fails on a perfectly good encoder and stops the update before the baseline move
