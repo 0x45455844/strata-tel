@@ -1,0 +1,80 @@
+{
+  "protocol": 1,
+  "instance_id": "default",
+  "run_id": "fake0000fake0000",
+  "name": "default",
+  "pid": 424242,
+  "version": "0.24.0-fake",
+  "started_at": "2026-12-01T00:00:00Z",
+  "lifecycle": "keep_running",
+  "state": "ready",
+  "api_url": "http://127.0.0.1:8000",
+  "model": {
+    "id": "qwen3.6-35b-a3b",
+    "context_length": 262144,
+    "slots": 2
+  },
+  "config": {
+    "model": "35b",
+    "port": 8000,
+    "context": "256k",
+    "slots": 2
+  },
+  "tick_ms": 1000,
+  "last_event_id": "fake0000fake0000.7",
+  "requests": [
+    {
+      "request_id": "req-1",
+      "api": "openai",
+      "client": "pi",
+      "phase": "writing",
+      "prompt_tokens": 1000,
+      "cached_tokens": 512,
+      "completion_tokens": 42,
+      "elapsed_ms": 1000,
+      "tokens_per_second": 42.0
+    }
+  ],
+  "engine": {
+    "memory": {
+      "budget_bytes": 42949672960,
+      "allocated_bytes": 32212254720,
+      "weights_bytes": 19327352832,
+      "kv_bytes": 10737418240
+    },
+    "slots": [
+      {
+        "index": 0,
+        "busy": true,
+        "tokens": 1042,
+        "request_id": "req-1"
+      },
+      {
+        "index": 1,
+        "busy": false,
+        "tokens": 0
+      }
+    ],
+    "cache": {
+      "ram": {
+        "entries": 1,
+        "bytes": 1073741824,
+        "hits": 3,
+        "hit_tokens": 900
+      },
+      "ssd": {
+        "entries": 2,
+        "bytes": 4294967296,
+        "limit_bytes": 34359738368,
+        "read_bytes": 0,
+        "written_bytes": 1073741824,
+        "hits": 1,
+        "hit_tokens": 300
+      }
+    },
+    "drafts": {
+      "cycles": 100,
+      "tokens": 260
+    }
+  }
+}

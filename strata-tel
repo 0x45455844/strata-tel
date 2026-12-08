@@ -15,6 +15,11 @@ Polls /metrics and renders a compact dashboard:
     SSD (the post-sleep state: slow, and it never recovers on its own)
   - one minute of history as ASCII sparklines (tok/s, disk MB/s)
 
+The render path carries BOTH views (TN3): the native dashboard above, then the
+columnar block of the common telemetry schema (tel_schema.py's spine) — the
+adapter is tel_schema.to_common, the same map the validator pins, so the two
+cannot drift (roadmap R11: this repo carries its own copy of the schema).
+
 Usage:
   strata-tel                live dashboard, refresh every 1.0s (Ctrl+C quits)
   strata-tel --once         single snapshot, then exit
@@ -33,6 +38,11 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+
+# tel_schema.py ships beside this script in the repo; the symlink in
+# ~/.local/bin resolves back to it.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tel_schema
 
 DEFAULT_PORT = int(os.environ.get("STRATA_PORT", "8080"))
 STOP = {"stop": False}
@@ -151,6 +161,35 @@ def recent_request(requests) -> str:
     return "  ".join(parts)
 
 
+def common_block(common: dict) -> str:
+    """The common view: the schema's field names over the adapter's values, in
+    native units. A field with no value now reads ? — the same reading the
+    native lines give a missing number."""
+    def val(name: str) -> str:
+        value = common.get(name)
+        if value is None or not isinstance(value, (int, float)) or isinstance(value, bool):
+            return "?"
+        if name.endswith("_bytes"):
+            return gb(value).strip()
+        if name.endswith("_tok_s"):
+            return f"{value:.2f} tok/s"
+        if name.endswith("_ms"):
+            return f"{value:.2f} ms"
+        return str(value)
+
+    v = {name: val(name) for name in tel_schema.FIELD_NAMES}
+    return "\n".join([
+        f"decode_tok_s {v['decode_tok_s']}  prefill_tok_s {v['prefill_tok_s']}  ttft_ms {v['ttft_ms']}",
+        f"cache_hits {v['cache_hits']}  cache_reused_tokens {v['cache_reused_tokens']} tok",
+        f"memory_current_bytes {v['memory_current_bytes']}  memory_limit_bytes {v['memory_limit_bytes']}",
+        f"queue_waiting {v['queue_waiting']}",
+        f"requests_submitted {v['requests_submitted']}  requests_completed {v['requests_completed']}"
+        f"  requests_failed {v['requests_failed']}",
+        f"decode_tokens_total {v['decode_tokens_total']} tok  drafted_tokens {v['drafted_tokens']}"
+        f"  accepted_draft_tokens {v['accepted_draft_tokens']}",
+    ])
+
+
 def render(m: dict) -> str:
     engine = m.get("engine", {})
     live = m.get("live", {})
@@ -233,6 +272,11 @@ def render(m: dict) -> str:
         current = series[-1] if series and isinstance(series[-1], (int, float)) else None
         out.append(line(name, spark(series) or "",
                         f"{num(current, '{:.1f}')} {unit} now"))
+    out += [
+        "",
+        "== common schema",
+        *common_block(tel_schema.to_common(m, engine="strata")).splitlines(),
+    ]
     return "\n".join(out)
 
 
