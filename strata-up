@@ -47,6 +47,14 @@
 #   CONV_CACHE_MIB / CONV_CACHE_SLOTS / CONV_CACHE_MIN_FREE_MIB /
 #   CONV_CACHE_MIN_TOKENS / CONV_CACHE_PARK_GAIN
 #                    parked-conversation cache in host RAM — see strata-ctl help
+#   LM_SAMPLER       the LM1 recorder this launcher spawns once the engine is
+#                    verified (default $HOME/.pi/scripts/lm-sampler — the
+#                    neutral home, neither engine repo owns it). The sampler
+#                    guards itself (one per engine+port via a lock beside the
+#                    observation file), so this spawns on EVERY verified up and
+#                    a second one exits at its door; a missing sampler is a
+#                    note on stderr, never a launch failure — the engine is
+#                    the point, the recorder is the passenger.
 #
 # API key: the server always runs with its per-port key (strata-ctl key, stored
 # under ~/Library/Application Support/Strata/api-keys/). That file is the store;
@@ -456,6 +464,28 @@ else
     # A wake was seen and the pack survived: worth one line, because it is the
     # answer to "why was the first request slow" before anyone has to ask it.
     case "$cold" in warm*woke*) echo "strata-up: $cold" ;; esac
+fi
+
+# --- LM1: the observation recorder rides the engine --------------------------
+# The ruling: the sampler is local to the *-up runs — this is the spawn, and
+# the only thing on this box's strata side that spawns it. It fires once the
+# engine is verified (steps 1, 2 and 2b done — every restart path has run),
+# including the common no-op: the sampler guards itself (a lock beside the
+# observation file, one per engine+port), so when one is already alive this
+# spawn exits at its door — cheap, and never a duplicate writer. Before step 3
+# on purpose: the engine outlives this script even when the models.json write
+# below fails, and a running engine is worth recording whether or not pi got
+# its row. Detached: the subshell reparents the sampler, so step 4's exec pi
+# cannot take it down. Politeness: a missing sampler is a note, never a
+# failure — the launch is about the engine.
+LM_SAMPLER="${LM_SAMPLER:-$HOME/.pi/scripts/lm-sampler}"
+if [ -x "$LM_SAMPLER" ]; then
+    LM_RECORDER_DIR="$HOME/Library/Application Support/lm-recorder"
+    mkdir -p "$LM_RECORDER_DIR"
+    ( nohup "$LM_SAMPLER" --engine strata --port "$PORT" \
+        >>"$LM_RECORDER_DIR/sampler.log" 2>&1 & )
+else
+    echo "strata-up: note — $LM_SAMPLER not found; LM1 recorder not spawned (engine unaffected)" >&2
 fi
 
 # --- 3. Write the Strata provider into models.json -------------------------
