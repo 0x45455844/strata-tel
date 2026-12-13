@@ -88,7 +88,12 @@
 #                    Written to the context flag the config names (--max-context
 #                    on the Qwen families, --ctx on Ling-3.2-Air — the engine
 #                    exits 2 on a flag it does not know, so a CTX that writes one
-#                    is refused). Unset = leave the config alone.
+#                    is refused), and a context flag left in user_args is stripped
+#                    with it: the server merges user_args over args at every
+#                    start, so an unstripped one serves the old window over the
+#                    order. args_written is stamped with the rewrite, so the
+#                    server's capture never folds it back as a hand edit. Unset =
+#                    leave the config alone.
 #                    Past the model's trained length the stock rope angles are
 #                    out of spec, so CTX also adds rope scaling (ROPE_SCALING)
 #                    — which the Metal engine does not apply. See ROPE_SCALE.
@@ -749,6 +754,37 @@ if ctx:
         else:
             unsetarg("--rope-scale")
         unsetarg("--yarn-orig-ctx")
+    # CTX= is a standing order and nothing below it may undo it: the server
+    # merges user_args over args at every start ("for the same flag the person's
+    # value wins"), so a context flag left in user_args would serve the old
+    # window over this one no matter what args says. Strip the family from the
+    # person's list — the order outranks it — and record it as a change, so the
+    # file is written even when args already carried the number (setarg alone is
+    # a no-op there, and the leftover would survive to the next start).
+    ua = [str(a) for a in (cfg.get("user_args") or [])]
+    kept_ua, stripped_ua, ui = [], [], 0
+    while ui < len(ua):
+        a = ua[ui]
+        hit = next((f for f in ("--max-context", "--max-ctx", "--context", "--ctx")
+                    if a == f or a.startswith(f + "=")), None)
+        if hit is None:
+            kept_ua.append(a)
+            ui += 1
+        elif a.startswith(hit + "="):
+            stripped_ua.append(a)
+            ui += 1
+        else:
+            stripped_ua.append(a)
+            if ui + 1 < len(ua):
+                stripped_ua.append(str(ua[ui + 1]))
+            ui += 2
+    if stripped_ua:
+        if kept_ua:
+            cfg["user_args"] = kept_ua
+        else:
+            cfg.pop("user_args", None)
+        changes.append("user_args: " + " ".join(stripped_ua)
+                       + " -> stripped (CTX= owns the window; the server merges user_args over args)")
 else:
     # No CTX, so the rope args are not rewritten — which leaves an invalid one
     # in place to either stop the engine at start (it validates the type and
@@ -825,6 +861,11 @@ if changes:
         raise SystemExit(75)
 
     cfg["args"] = args
+    # Stamp the rewrite as written — user_args.py asks exactly this of every
+    # writer that changes args itself: unstamped, the server's capture() reads
+    # the difference as a hand edit and folds it back over user_args at the next
+    # start, where a re-save can leave the person's old value winning.
+    cfg["args_written"] = list(args)
     # Strata's own save() (serve/runconfig.py:164) owns "<name>.bak" and copies
     # over it on every save, so a backup under that name is not ours to count
     # on — this one is only ever written by us, and only for the first write.

@@ -35,11 +35,21 @@
 #                    default 180
 #   CTX              the context to serve: 65536 | 128k | 256k | 1m. Applied to
 #                    the run config by strata-ctl up (with rope scaling past the
-#                    trained length). It is NOT written to models.json: this
-#                    script never states a window. The scout dials the engine on
-#                    every startup and reports the number it really serves, and a
-#                    row carries one only when nothing probes it — then it is its
-#                    author's, and a launch leaves it alone.
+#                    trained length). The window a launch acts on resolves down a
+#                    ladder: CTX= first, then the config's declared window — read
+#                    off whichever spelling the config names (--max-context on the
+#                    Qwen families, --ctx on Ling-3.2-Air), never one spelling
+#                    alone — then the engine's default. CTX= beats both lower
+#                    rungs and nothing undoes it: up writes the config's flag,
+#                    strips any context flag left in user_args (the server merges
+#                    user_args over args at every start, so a leftover would
+#                    serve the old window over the order), and stamps
+#                    args_written so the rewrite never reads as a hand edit.
+#                    It is NOT written to models.json: this script never states a
+#                    window. The scout dials the engine on every startup and
+#                    reports the number it really serves, and a row carries one
+#                    only when nothing probes it — then it is its author's, and a
+#                    launch leaves it alone.
 #                    Unset: whatever the config already says.
 #                    An exported CTX is a standing order, so the restart it
 #                    needs is only ever done for a CTX the caller passed, and
@@ -69,9 +79,15 @@
 # cannot authenticate, so the launch stops and says so, and shows no switch
 # verb. A server that answers but cannot be read is not a server that is idle.
 #
-# One provider, one model, no swap mid-session: the model is chosen once, here,
-# and the provider in models.json ends up holding exactly that one model, so pi
-# has no second entry to switch to. Changing model means a new strata-up.
+# One provider, one chosen model, no swap mid-session: the model is chosen once,
+# here, and the provider's model array in models.json is add-if-missing — the
+# served model's row is ensured (kept as found when present, appended as a stub
+# when missing) and every row already in the array is left exactly as written,
+# tuned fields and all: the file is tracked and the rows are their authors', and
+# a launch that serves one model does not delete the others. A sibling row is a
+# model this port does not serve right now — switching to it in pi gets a dead
+# id until a launch serves it; that trade is the ruling's, not an oversight.
+# Changing model means a new strata-up.
 #
 # The model id in models.json is the run config's model_name — the id the
 # server reports in /v1/models. A live server serving another model is a hard
@@ -187,12 +203,19 @@ for path in sorted(glob.glob(os.path.join(os.environ["STRATA_INSTALL_DIR"], "str
         print(f"{tag}\t<no model_name>\t")
         continue
     args = [str(a) for a in (cfg.get("args") or [])]
+    # The declared context, off whichever spelling the config names — the same
+    # family rule as read_cfg_ctx below. One spelling read alone shows "?" for
+    # every config that names another, in the menu of the very choice being made.
     ctx = ""
-    for i, a in enumerate(args):
-        if a == "--max-context" and i + 1 < len(args):
-            ctx = args[i + 1]
-        elif a.startswith("--max-context="):
-            ctx = a.split("=", 1)[1]
+    for flag in ("--max-context", "--max-ctx", "--context", "--ctx"):
+        if not any(a == flag or a.startswith(flag + "=") for a in args):
+            continue
+        for i, a in enumerate(args):
+            if a == flag and i + 1 < len(args):
+                ctx = args[i + 1]
+            elif a.startswith(flag + "="):
+                ctx = a.split("=", 1)[1]
+        break
     print(f"{tag}\t{cfg['model_name']}\t{ctx}")
 PY
 }
@@ -327,24 +350,34 @@ cfg_name=$(printf '%s\n' "$resolved" | sed -n 1p)
 MODEL_ID=$(printf '%s\n' "$resolved" | sed -n 2p)
 VISION=$(printf '%s\n' "$resolved" | sed -n 3p)
 # The context the config asks for, read after strata-ctl up has applied CTX to
-# it. Same last-occurrence rule as strata-ctl's config_flag.
+# it — the config's declared window, the second rung of the CTX ladder.
 
-# Read one engine flag out of the resolved run config ("" when absent).
-read_cfg_flag() {
-    STRATA_INSTALL_DIR="$INSTALL_DIR" STRATA_MODEL="$STRATA_MODEL" FLAG="$1" python3 -c '
+# The config's declared context, off whichever spelling the config names: the
+# same family rule strata-ctl's apply_run_config reads by (--max-context on the
+# Qwen families, --ctx on Ling-3.2-Air — its engine exits 2 on the other), last
+# occurrence winning inside the family. One spelling read alone answers "" for
+# every config that names another, and a "" here silently skips the drift check
+# in step 2 that sizes pi to the window the config asks for.
+read_cfg_ctx() {
+    STRATA_INSTALL_DIR="$INSTALL_DIR" STRATA_MODEL="$STRATA_MODEL" python3 - 2>/dev/null <<'PYCTX'
 import json, os
-home, model, flag = os.environ["STRATA_INSTALL_DIR"], os.environ["STRATA_MODEL"], os.environ["FLAG"]
+home, model = os.environ["STRATA_INSTALL_DIR"], os.environ["STRATA_MODEL"]
 try:
     args = [str(a) for a in json.load(open(os.path.join(home, f"strata-{model}.json")))["args"]]
 except (OSError, ValueError, KeyError):
     raise SystemExit(0)
-val = ""
-for i, a in enumerate(args):
-    if a == flag:
-        val = args[i + 1] if i + 1 < len(args) else ""
-    elif a.startswith(flag + "="):
-        val = a[len(flag) + 1:]
-print(val)' 2>/dev/null
+for flag in ("--max-context", "--max-ctx", "--context", "--ctx"):
+    if not any(a == flag or a.startswith(flag + "=") for a in args):
+        continue
+    val = ""
+    for i, a in enumerate(args):
+        if a == flag:
+            val = args[i + 1] if i + 1 < len(args) else ""
+        elif a.startswith(flag + "="):
+            val = a[len(flag) + 1:]
+    print(val)
+    break
+PYCTX
 }
 
 # Pin the tag for every strata-ctl call below (up *and* restart): an
@@ -364,8 +397,9 @@ export STRATA_MODEL
 "$STRATA_CTL_DIR/strata-ctl" up "$PORT" \
     || die "strata-ctl up failed (its own line above says why); models.json was left alone"
 # CTX has landed in the config by now (up refuses a value it cannot apply), so
-# this is the number the engine will serve on the next start.
-CTX_CFG=$(read_cfg_flag --max-context)
+# this is the number the engine will serve on the next start — off the config's
+# own spelling, whatever it names.
+CTX_CFG=$(read_cfg_ctx)
 
 # --- 2. What the live engine serves, and whether it has to change ----------
 # Decided BEFORE models.json is written: pi has to be sized to the server it is
@@ -490,8 +524,9 @@ fi
 
 # --- 3. Write the Strata provider into models.json -------------------------
 # The provider is the LOOPBACK entry already pointing at this port (or a new
-# entry beside whatever else is declared), and it
-# ends up with exactly one model: step 0a's. Nothing else is ever listed.
+# entry beside whatever else is declared), and its model array ends up
+# add-if-missing: step 0a's model ensured — a stub when absent, the row as
+# written when present — and every sibling row left alone. Nothing is dropped.
 # No samplingParams: sampling truth lives on the server (shared-settings.json,
 # applied by strata-ctl up from the same env vars). If a per-client override
 # is ever wanted, write samplingParams here — the scout's carry-over sends it.
@@ -513,7 +548,6 @@ def is_local(url):
 
 path = Path(sys.argv[1]).expanduser().resolve()
 provider_name, model_id, port, key_reference, vision = sys.argv[2:7]
-dropped = []
 
 path.parent.mkdir(parents=True, exist_ok=True)
 lock_fd = os.open(path.parent, os.O_RDONLY)
@@ -566,18 +600,20 @@ try:
             "models": [],
         }
         providers[key] = provider
-    # One model per provider, on purpose: this array is pi's model list, and a
-    # second entry is a model the port cannot serve — a session that switches to
-    # it gets a dead id. The array is rebuilt around the model chosen in step
-    # 0a, keeping that entry's tuned fields and dropping its siblings.
+    # Add-if-missing, never delete: the served model's row is ensured — kept
+    # exactly as found when present, appended as a stub when missing — and every
+    # sibling row stays as written, tuned fields and all. The file is tracked and
+    # the rows are their authors'; a launch serves one model, it does not own the
+    # list. A sibling is a model this port does not serve right now — switching
+    # to it in pi gets a dead id until a launch serves it.
     entries = provider.get("models")
     entries = entries if isinstance(entries, list) else []      # a hand-edited provider
     model = next((m for m in entries if isinstance(m, dict) and m.get("id") == model_id), None)
-    dropped = [m for m in entries if not (isinstance(m, dict) and m.get("id") == model_id)]
     if model is None:
         model = {"id": model_id, "reasoning": True,
                  "input": ["text", "image"] if vision == "1" else ["text"]}
-    provider["models"] = [model]
+        entries.append(model)
+    provider["models"] = entries
     # No contextWindow, and no maxTokens: this writer never states a window. The
     # row it creates is loopback and the scout dials it every startup, so the
     # number pi compacts on is the one the engine answers with live; a row that
@@ -600,9 +636,6 @@ try:
             os.unlink(tmp)
 finally:
     os.close(lock_fd)
-for gone in dropped:      # the whole entry, so a hand-tuned one is copy-paste back
-    print(f"note: '{key}' no longer lists {json.dumps(gone, sort_keys=True)}"
-          f" — one model per provider, and this launch chose {model_id}", file=sys.stderr)
 kept = model.get("contextWindow")
 print(f"provider {key} -> {path}: {model_id} (key set, no samplingParams, "
       + (f"contextWindow {kept} kept as written)" if kept is not None

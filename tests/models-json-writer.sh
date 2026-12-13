@@ -2,13 +2,17 @@
 # tests/models-json-writer.sh — gate for the models.json writer inside strata-up.
 #
 # What it protects: the row pi resolves its Strata model from. The contract in
-# two sentences — strata-up keeps ONE provider per port and ONE model in it, the
-# model the run config names, and it states the CONTEXT of nothing: sampling is
-# server-side (shared settings), the window is probed. Everything else in the
-# file is the author's, and a launch must leave it alone.
+# two sentences — strata-up keeps ONE provider per port and ENSURES the ONE
+# model the run config names in it (add-if-missing: appended when absent, kept
+# as written when present, and no row is ever dropped), and it states the
+# CONTEXT of nothing: sampling is server-side (shared settings), the window is
+# probed. Everything else in the file is the author's, and a launch must leave
+# it alone.
 #
 # Three failures it exists to catch, all silent:
-#   * a second model in the array: pi would offer an id the port cannot serve;
+#   * a dropped sibling row: a launch that serves one model must not delete the
+#     rows other authors tuned — one ling spin replaced two qwen rows away and
+#     they were restored by hand from git;
 #   * a `contextWindow` in the row (case 1): every row this writer creates is
 #     loopback by construction, so every one of them is a row the scout probes and
 #     re-registers at startup — see the case for why a number here is the wrong
@@ -85,9 +89,9 @@ json.dump({'providers':$2}, open(sys.argv[1],'w'), indent=2)" "$1"
 # with it whichever machine the row points at.
 #
 # THE GATE for roadmap G1c: `CTX=128k strata-up` still dials the engine — the
-# `--max-context` write and the ctx-drift notes are strata-up's job — but the row
-# it writes carries no number. The launcher knows the context it configured; it
-# does not own the row's window.
+# ctx write (the flag the config names) and the ctx-drift notes are strata-up's
+# job — but the row it writes carries no number. The launcher knows the context
+# it configured; it does not own the row's window.
 win="$t/window.json"
 run_writer "$win" Strata "unsloth/A:Q4" 8080 'REF' 1
 expect "a created row carries NO contextWindow" \
@@ -150,32 +154,32 @@ run_writer "$f" Strata "unsloth/A:Q4" 8080 k 0
 expect "a later text-only launch does not rewrite the row it found" \
 	"$(get "$f" "['providers']['Strata']['models'][0]['input']")" '["text", "image"]'
 
-# --- 3. one model per provider ----------------------------------------------
-# The array is pi's model list: a second entry is a model the port cannot serve,
-# and a session that switches to it gets a dead id. So the array is rebuilt
-# around the launch's model — and what it drops is printed in full, because a
-# hand-tuned entry has to be copy-pasteable back.
+# --- 3. add-if-missing, never delete ----------------------------------------
+# The array is pi's model list AND the file is tracked: a launch serves one
+# model, it does not own the list. The served model's row is ensured — kept
+# exactly as found when present — and every sibling stays as written, tuned
+# fields and all. (The old rule rebuilt the array around the launch's model and
+# printed the dropped rows for copy-back; that announced the loss but was the
+# loss.)
 one="$t/one-model.json"
 write_fixture "$one" "{'Strata':{'baseUrl':'http://127.0.0.1:8080/v1','apiKey':'k','models':[\
 {'id':'unsloth/A:Q4','samplingParams':{'temperature':0.5}},\
 {'id':'unsloth/OLD:Q3','samplingParams':{'temperature':1.0}}]}}"
 run_writer "$one" Strata "unsloth/A:Q4" 8080 k 1
-expect "the launch keeps exactly ONE row, the model it served" \
+expect "the launch keeps EVERY row, the served one's tuned fields as written" \
 	"$(get "$one" "['providers']['Strata']['models']")" \
-	'[{"id": "unsloth/A:Q4", "samplingParams": {"temperature": 0.5}}]'
-says "…and prints the dropped row in full, so it can be pasted back" \
-	'"temperature": 1.0'
+	'[{"id": "unsloth/A:Q4", "samplingParams": {"temperature": 0.5}}, {"id": "unsloth/OLD:Q3", "samplingParams": {"temperature": 1.0}}]'
+silent "…and says nothing about dropping, because there is no dropping" "no longer lists"
 
-# A launch of a DIFFERENT weight replaces the row: the tuned fields of the old
-# weight's entry do not follow the new id (they were tuned for another model).
+# A launch of a DIFFERENT weight appends its stub beside the old row: the tuned
+# fields stay with the id their author tuned them for.
 swap="$t/swap.json"
 write_fixture "$swap" "{'Strata':{'baseUrl':'http://127.0.0.1:8080/v1','apiKey':'k','models':[\
 {'id':'unsloth/A:Q4','samplingParams':{'temperature':0.5}}]}}"
 run_writer "$swap" Strata "unsloth/B:Q6" 8080 k 1
-expect "a swap writes a clean stub for the new weight" \
+expect "a swap appends a clean stub for the new weight beside the old row" \
 	"$(get "$swap" "['providers']['Strata']['models']")" \
-	'[{"id": "unsloth/B:Q6", "input": ["text", "image"], "reasoning": true}]'
-says "…and says what it removed" "no longer lists"
+	'[{"id": "unsloth/A:Q4", "samplingParams": {"temperature": 0.5}}, {"id": "unsloth/B:Q6", "input": ["text", "image"], "reasoning": true}]'
 
 # --- 4. a steady state changes nothing --------------------------------------
 before=$(get "$swap" "['providers']")
@@ -190,8 +194,9 @@ run_writer "$bak" Strata "unsloth/SECOND:Q2" 8080 k 1
 run_writer "$bak" Strata "unsloth/THIRD:Q3" 8080 k 1
 expect "the .bak keeps what was there before the FIRST change" \
 	"$(get "$bak.bak" "['providers']['Strata']['models'][0]['id']")" '"unsloth/ORIGINAL:Q1"'
-expect "…while the live row names the newest weight" \
-	"$(get "$bak" "['providers']['Strata']['models'][0]['id']")" '"unsloth/THIRD:Q3"'
+expect "…while the live array keeps the original and appends each new weight" \
+	"$(get "$bak" "['providers']['Strata']['models']")" \
+	'[{"id": "unsloth/ORIGINAL:Q1"}, {"id": "unsloth/SECOND:Q2", "input": ["text", "image"], "reasoning": true}, {"id": "unsloth/THIRD:Q3", "input": ["text", "image"], "reasoning": true}]'
 
 # --- 6. the provider is the one already pointing at the port ----------------
 adopt="$t/adopt.json"
