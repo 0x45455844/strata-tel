@@ -520,6 +520,29 @@ for i, a in enumerate(args):
 print(val)' "$INSTALL_DIR/$1" 2>/dev/null
 }
 
+# The config's declared context, off whichever spelling the config names: the
+# same family rule apply_run_config reads by (--max-context on the Qwen
+# families, --ctx on Ling-3.2-Air — its engine exits 2 on the other), last
+# occurrence winning inside the family, first family found on a config that
+# names both (apply_run_config refuses CTX= on that one). status's ctx line
+# read --max-context alone and showed nothing — no configured number, no
+# drift warning — for every config naming another spelling.
+config_ctx() {
+    python3 -c 'import json, sys
+args = [str(a) for a in (json.load(open(sys.argv[1])).get("args") or [])]
+for flag in ("--max-context", "--max-ctx", "--context", "--ctx"):
+    if not any(a == flag or a.startswith(flag + "=") for a in args):
+        continue
+    val = ""
+    for i, a in enumerate(args):
+        if a == flag:
+            val = args[i + 1] if i + 1 < len(args) else ""
+        elif a.startswith(flag + "="):
+            val = a[len(flag) + 1:]
+    print(val)
+    break' "$INSTALL_DIR/$1" 2>/dev/null
+}
+
 # One top-level key out of the run config (backend, model_name, port ...), as
 # opposed to the engine args config_flag reads. Empty when the key is absent.
 config_key() {
@@ -1211,8 +1234,10 @@ print(", ".join(key + "=" + str(settings[key]) for key in sorted(settings)))' "$
         else
             echo "sample (none set)"
         fi
-        # Context check: the limit lives in the run config, not a flag.
-        want=$(config_flag "$cfg" --max-context 2>/dev/null)
+        # Context check: the limit lives in the run config, not a flag — read
+        # off whichever spelling the config names (C19: one spelling alone
+        # showed nothing for the others).
+        want=$(config_ctx "$cfg")
         live_ctx=$(live_max_context)
         # 0 is what the engine reports before it says READY: not a context, and
         # comparing it would claim a restart is needed when nothing changed.
