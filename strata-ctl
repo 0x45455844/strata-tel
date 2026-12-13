@@ -85,7 +85,10 @@
 # The engine reads these off its command line only — there is no env
 # override inside it — so the config is the one place they can be applied:
 #   CTX              the context the engine serves: 65536 | 128k | 256k | 1m.
-#                    Written to --max-context. Unset = leave the config alone.
+#                    Written to the context flag the config names (--max-context
+#                    on the Qwen families, --ctx on Ling-3.2-Air — the engine
+#                    exits 2 on a flag it does not know, so a CTX that writes one
+#                    is refused). Unset = leave the config alone.
 #                    Past the model's trained length the stock rope angles are
 #                    out of spec, so CTX also adds rope scaling (ROPE_SCALING)
 #                    — which the Metal engine does not apply. See ROPE_SCALE.
@@ -607,6 +610,17 @@ def peek(flag):
     return held[-1] if held else None
 
 
+def peek_ctx():
+    """The config's context number, off whichever spelling the config names.
+    The engines differ: Ling-3.2-Air's engine calls it --ctx, the Qwen
+    families --max-context (setup.py reads it the same way)."""
+    for flag in ("--max-context", "--max-ctx", "--context", "--ctx"):
+        held = find(flag)
+        if held:
+            return held[-1]
+    return None
+
+
 def strip(flag):
     """Remove every occurrence of the flag, `--flag V` and `--flag=V` alike,
     and return the values it held. A trailing `--flag` with no value goes too:
@@ -695,8 +709,19 @@ if rope_f:
 ctx = os.environ.get("CTX", "").strip()
 if ctx:
     n = parse_len(ctx, "CTX")
-    setarg("--max-context", n)
+    # The engine reads its options off its command line only and exits 2 on an
+    # unknown flag, so the context is written to the spelling the config's own
+    # engine takes (--ctx for Ling-3.2-Air, --max-context for the Qwen
+    # families). A CTX that writes a spelling the engine does not know kills
+    # the server it meant to size. Two spellings at once is a config that
+    # cannot boot either: refuse and name the fix rather than pick one.
+    held_ctx = [f for f in ("--max-context", "--max-ctx", "--context", "--ctx") if find(f)]
+    if len(held_ctx) > 1:
+        die(f"the config names {len(held_ctx)} context flags ({', '.join(held_ctx)}): the engine takes one and exits 2 on an unknown flag — remove the one it does not know, then CTX=<n> again")
+    setarg(held_ctx[0] if held_ctx else "--max-context", n)
     if n > trained:
+        if str(cfg.get("arch") or "") == "ling32":
+            die(f"CTX={n} is past Ling-3.2-Air's trained {trained}: its engine takes no rope-scaling flags, and the trained length is its ceiling (TRAINED_CTX=<n> if this pack is trained longer)")
         method = rope_m or "yarn"
         if method == "none":
             die(f"CTX={n} is past the trained {trained}: rope scaling none is out of spec "
@@ -830,9 +855,11 @@ if changes:
     # engine's own vram_free_mib: 21322 MiB free at --max-context 65536 against
     # 13435 at 262144, so ~41 MiB per 1024 tokens. strata-ctl status prints the
     # live figure; trust that one.
-    if os.environ.get("CTX", "").strip():
+    # (Ling's KV is a lazy latent — 16 KiB a token, the arithmetic ling32_fit
+    # owns; this estimate is the Qwen metal engine's.)
+    if os.environ.get("CTX", "").strip() and str(cfg.get("arch") or "") != "ling32":
         try:
-            tok = int(peek("--max-context"))
+            tok = int(peek_ctx())
         except (TypeError, ValueError):
             tok = 0
         if tok:
@@ -848,7 +875,7 @@ backend = str(cfg.get("backend") or "")
 if not backend and "metal" in str(cfg.get("exe") or ""):
     backend = "metal"
 try:
-    served = int(peek("--max-context"))
+    served = int(peek_ctx())
 except (TypeError, ValueError):
     served = 0
 if backend == "metal" and peek("--rope-scaling") not in (None, "none") and served > trained:
