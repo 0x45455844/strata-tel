@@ -34,7 +34,7 @@
 #                               strata-update.sh: ask, do not re-derive it)
 #
 # PORT defaults to $STRATA_PORT, then 8080 (strata-up and strata-tel read
-# $PORT, default 8080 — the same split as the splash trio).
+# $PORT, default 8080 — the ctl reads $STRATA_PORT, up and tel read $PORT).
 #
 # A key name is <port> or <box>-<port> (a port number does not identify a
 # machine): letters, digits, '.', '-', '_', first character a letter or digit,
@@ -148,7 +148,7 @@
 # Any other exported STRATA_* / STRATA_METAL_* var (arena size, prompt chunk,
 # spec window, HC_Q8, ...) is inherited by the spawned server as is.
 #
-# Context: unlike splash's --max-context flag, the limit lives in the run
+# Context: the limit lives in the run
 # config (written by Strata's setup.sh). status compares config against live
 # engine and reports a mismatch; CTX=<n> is how you change it from here.
 #
@@ -235,7 +235,7 @@ BASE_URL="http://127.0.0.1:${PORT}"
 
 # The one name rule of the key store. It cannot be "digits only": a port
 # number does not identify a machine, so `m2-8100`-style box-prefixed names are
-# legitimate (the splash mirror convention). What it must reject is any name
+# legitimate. What it must reject is any name
 # that escapes the directory or reads like a flag — `strata-ctl key --help`
 # minted a real secret named "--help", and `key ../outside` wrote one level UP,
 # out of the store. Both exited 0. Checked at the two places a key file is
@@ -1364,7 +1364,7 @@ do_logs() {
 }
 
 do_key() {
-    # Two jobs, deliberately split — the rule splash-ctl applies. `key` generates,
+    # Two jobs, deliberately split. `key` generates,
     # because `up` needs a key to exist before it can hand the server one.
     # `key --show` never writes: a client that resolves its secret on every launch
     # (pi runs the models.json apiKey command each time it authenticates) would

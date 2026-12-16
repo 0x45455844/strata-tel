@@ -323,8 +323,8 @@ says "…and says what it wrote" "contextWindow None -> 262144"
 
 # A fresh box: the call ensures the stub row AND lands the window in one write —
 # the served row exists by construction, so there is no note-and-skip path here
-# (unlike a separate post-up call, splash-up's shape: its floor call runs before
-# the engine up, strata-up's runs after).
+# (a writer that ran BEFORE the engine was up would need one for a row it cannot
+# read; strata-up's runs after, so the served value is already in hand).
 fresh_served="$t/served-fresh.json"
 run_writer "$fresh_served" Strata "unsloth/A:Q4" 8080 k 1 262144
 expect "a fresh box gets the stub row AND the served window in one write" \

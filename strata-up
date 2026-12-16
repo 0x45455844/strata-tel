@@ -7,8 +7,8 @@
 # server's shared settings first), and exec pi wired to it.
 #
 # Keys (env vars):
-#   PORT             server port, default 8080 (splash keeps 8100 — they run
-#                    side by side)
+#   PORT             server port, default 8080 (8100 is another server's port on
+#                    this box — they run side by side)
 #   STRATA_HOME      the Strata install, default ~/.tools/strata
 #   STRATA_MODEL     the run config tag (strata-<tag>.json's stem minus
 #                    'strata-'). The configs live in the install dir, which is
@@ -93,7 +93,8 @@
 #
 # The model id in models.json is the run config's model_name — the id the
 # server reports in /v1/models. A live server serving another model is a hard
-# mismatch, so strata-up restarts it (the same check splash-up does). A live
+# mismatch, so strata-up restarts it: pi is pointed at the id in models.json, and
+# a server serving something else cannot answer it. A live
 # server on another context is restarted too, but only when CTX was passed and
 # the server is idle; otherwise pi is sized to what is live and the config
 # waits for a restart someone chooses.
@@ -180,7 +181,7 @@ print(data[0]["id"] if data and isinstance(data[0], dict) and isinstance(data[0]
 
 # --- 0a. Which model? ------------------------------------------------------
 # One choice, made once, before anything is written or restarted. A single run
-# config needs no question; several get splash-up's menu on a terminal, and off
+# config needs no question; several get a menu on a terminal, and off
 # a terminal the model the port already serves is adopted — the running engine
 # is the truth about what is up, and restarting a shared engine to satisfy a
 # guess is not a script's or a scout's call to make.
@@ -574,7 +575,7 @@ try:
     # be loopback, and that is not a detail — a suffix match on `:8080` also hits
     # `http://100.90.65.49:8080/v1`, and adopting that entry overwrites another
     # Mac's apiKey with this box's local key reference and drops the row its
-    # author typed. Same rule splash-up follows, and the one the key store follows
+    # author typed. The key store follows the same rule
     # (agent/lib/engine-secret.ts, localPort).
     match = next(
         ((k, p) for k, p in providers.items()

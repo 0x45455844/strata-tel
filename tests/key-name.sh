@@ -131,7 +131,7 @@ printf '{ "backend": "metal", "args": [] }\n' >"$t/strata/terminal/strata-test.j
 # was started" just as loudly as the name rule does.
 # A port nothing answers on: `up` on a port that IS answering takes the
 # already-ready path and never spawns, which would read as a broken tree.
-# (8100 is splash's default, so a fixed number here is a false alarm.)
+# (8100 is another server's port on this box, so a fixed number here is a false alarm.)
 free_port=$(python3 -c 'import socket
 s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')
 rm -f "$t/argv"
@@ -157,7 +157,7 @@ cat >"$t/pi/models.json" <<EOF
   "Strata": { "apiKey": "!$ctl key --show 8100" },
   "Remote": { "apiKey": "!$ctl key --show m2-8100" },
   "Ghost":  { "apiKey": "!$ctl key --show 7777" },
-  "Splash": { "apiKey": "!$HOME/.local/bin/splash-ctl key --show 8100" }
+  "Foreign": { "apiKey": "!$HOME/.local/bin/other-ctl key --show 8100" }
 } }
 EOF
 out=$(PI_CODING_AGENT_DIR="$t/pi" sh "$ctl" key --list 2>&1); rc=$?
@@ -170,7 +170,7 @@ printf '%s\n' "$out" | grep -q "^7777	MISSING" \
     && ok "referenced-but-unminted name announced as MISSING" || bad "--list: $out"
 printf '%s\n' "$out" | grep -q "^m2-8100	referenced by: Remote$" \
     && ok "box-prefixed file matched to its provider" || bad "--list: $out"
-case "$out" in *"Splash"*) bad "another store's apiKey claimed the census: $out";; *) ok "other engines' apiKeys ignored";; esac
+case "$out" in *"Foreign"*) bad "another store's apiKey claimed the census: $out";; *) ok "other engines' apiKeys ignored";; esac
 printf '%s\n' "$out" | grep -q "3 file(s), 1 stray, 1 missing, 0 broken" \
     && ok "summary counts" || bad "summary: $out"
 
