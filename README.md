@@ -1,5 +1,5 @@
 <!-- budget: ≤ 300 lines / 20 KB — read whole by whoever sets up or catches up a Mac.
-     At 300 / 18.9 KB → ok (at the line cap: what is added here is taken here).
+     At 299 / 18.8 KB → ok, 1 line of headroom under the cap.
      Check: ~/.pi/scripts/doc-budget -->
 
 # strata-tel
@@ -117,7 +117,7 @@ its own data folder and its own scripts — see `~/Weights/strata-huihui/README.
 folder (`strata-prune --data-dir ~/Weights/strata-huihui`) and it reads its
 `SOURCE` file, so the `RESTORE.md` names the bytes that are really there.
 
-`splash` keeps port 8100; Strata defaults to 8080 — they run side by side.
+Strata defaults to port 8080 (`PORT` overrides) — it coexists with other engines.
 The first `up` after boot is slow (the engine maps the pack and macOS warms
 the file cache: minutes, the Mac feels sluggish — expected). `strata-ctl up`
 waits up to 15 minutes. The server outlives the terminal that started it —
@@ -170,15 +170,14 @@ leave a dead port behind. `CTX=256k strata-up` is the whole change.
 
 ## Sampling: where the truth lives
 
-Unlike splash (which has no server-side sampling, so its sampling keys live
-in pi's `models.json` and scout copies them at registration), **Strata has
-first-class server-side sampling**: the server merges model-card defaults <
+**Strata has first-class server-side sampling**: the server merges model-card
+defaults <
 the run-config `sampling` block < the shared Chat settings (
 `strata-<tag>.shared-settings.json`, settable live via `POST /settings`) <
 per-request fields (which win over all). So:
 
-- the everyday values live **on the server**, written by `strata-ctl up` from
-  the same env vars splash-up uses — one owner per value;
+- the everyday values live **on the server**, written by `strata-ctl up` from its sampling
+  env vars (`TEMPERATURE`, `TOP_P`, `TOP_K`, `SEED`) — one owner per value;
 - `strata-up` writes **no `samplingParams`** into `models.json`; if a
   per-client override is ever wanted, that is the place (the scout carries
   declared sampling into the live registration, where it wins per request).
