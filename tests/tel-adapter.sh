@@ -1,9 +1,9 @@
 #!/bin/sh
-# tests/tel-adapter.sh — the TN3 gate: strata-tel speaks the schema.
+# tests/tel-adapter.sh — the adapter gate: strata-tel speaks the schema.
 #
 # The adapter (tel_schema.to_common, engine="strata") turns a /metrics dict
-# into the 14 common fields through the SAME map the copied TN1 validator
-# pins — value-for-value against fixtures/strata_metrics.json — and render()
+# into the 14 common fields through the SAME map the copied schema's
+# validator pins — value-for-value against fixtures/strata_metrics.json — and render()
 # carries the native dashboard AND the common block. The fixture is an idle
 # dump: live.* nulls and the map's ABSENTs pin as "no value now" (None), so
 # both readings are pinned, not just the busy ones. Mutations, both ways: a
@@ -42,7 +42,7 @@ st = load("strata_tel", "strata-tel")   # imports tel_schema from ROOT's dir
 ts = st.tel_schema
 metrics = json.loads((root / "fixtures" / "strata_metrics.json").read_text())
 
-# The TN1 fixture's recorded values — literals on purpose: the pin is against
+# The recorded fixture's values — literals on purpose: the pin is against
 # the fixture, not against the adapter's own reading of it. None is a pin too:
 # live.* nulls between generations and the map's ABSENTs all read "no value now".
 EXPECTED = {
@@ -74,7 +74,7 @@ def check(name, cond):
 common = ts.to_common(metrics, engine="strata")
 check("the adapter emits every spine field", sorted(common) == sorted(ts.FIELD_NAMES))
 for field, expected in EXPECTED.items():
-    check(f"{field} = {expected} on the TN1 fixture", common.get(field) == expected)
+    check(f"{field} = {expected} on the recorded fixture", common.get(field) == expected)
 
 out = st.render(metrics)
 check("render carries the native view", out.startswith("== strata ·"))
@@ -95,7 +95,7 @@ for pinned in [
 sys.exit(1 if fails else 0)
 PY
 
-echo "== the adapter + render pin against the TN1 fixture =="
+echo "== the adapter + render pin against the recorded fixture =="
 python3 "$scratch/check.py" "$repo" && ok "all 14 fields and the rendered block" \
     || bad "the pins broke on the unmutated repo"
 

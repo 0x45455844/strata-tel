@@ -57,9 +57,9 @@
 #   CONV_CACHE_MIB / CONV_CACHE_SLOTS / CONV_CACHE_MIN_FREE_MIB /
 #   CONV_CACHE_MIN_TOKENS / CONV_CACHE_PARK_GAIN
 #                    parked-conversation cache in host RAM — see strata-ctl help
-#   LM_SAMPLER       the LM1 recorder this launcher spawns once the engine is
-#                    verified (default $HOME/.pi/scripts/lm-sampler — the
-#                    neutral home, neither engine repo owns it). The sampler
+#   LM_SAMPLER       the observation recorder this launcher spawns once the
+#                    engine is verified (default $HOME/.pi/scripts/lm-sampler —
+#                    the neutral home, neither engine repo owns it). The sampler
 #                    guards itself (one per engine+port via a lock beside the
 #                    observation file), so this spawns on EVERY verified up and
 #                    a second one exits at its door; a missing sampler is a
@@ -500,7 +500,7 @@ else
     case "$cold" in warm*woke*) echo "strata-up: $cold" ;; esac
 fi
 
-# --- LM1: the observation recorder rides the engine --------------------------
+# --- The observation recorder rides the engine -------------------------------
 # The ruling: the sampler is local to the *-up runs — this is the spawn, and
 # the only thing on this box's strata side that spawns it. It fires once the
 # engine is verified (steps 1, 2 and 2b done — every restart path has run),
@@ -519,7 +519,7 @@ if [ -x "$LM_SAMPLER" ]; then
     ( nohup "$LM_SAMPLER" --engine strata --port "$PORT" \
         >>"$LM_RECORDER_DIR/sampler.log" 2>&1 & )
 else
-    echo "strata-up: note — $LM_SAMPLER not found; LM1 recorder not spawned (engine unaffected)" >&2
+    echo "strata-up: note — $LM_SAMPLER not found; observation recorder not spawned (engine unaffected)" >&2
 fi
 
 # --- 3. Write the Strata provider into models.json -------------------------

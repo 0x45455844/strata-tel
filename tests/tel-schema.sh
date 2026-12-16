@@ -1,5 +1,5 @@
 #!/bin/sh
-# tests/tel-schema.sh — the TN1 gate: the common telemetry schema's validator is
+# tests/tel-schema.sh — the schema gate: the common telemetry schema's validator is
 # green against the three recorded fixtures, and it FAILS when it should — a
 # broken path, a dropped mapping, and a stale ABSENT (an engine that grew the
 # metric without the schema moving) each turn the validator red. No engine, no

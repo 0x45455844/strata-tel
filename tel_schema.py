@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tel_schema.py — the common telemetry schema (TN1, roadmap R11) and its validator.
+"""tel_schema.py — the common telemetry schema and its validator.
 
 The shared spine is MINIMAL by ruling: decode tok/s, prefill tok/s, TTFT, cache
 hits/reuse, memory, queue, lifetime counts, drafts — nothing else. Each engine's
@@ -9,7 +9,7 @@ engine-side ask: kapitsa's socket /status has no TTFT, no prefill rate, no queue
 depth and no lifetime counters (measured on the live dump in fixtures/).
 
 This file is the ORIGIN copy (splash-tel). strata-tel and kapi-tel carry their
-own copy — duplication is accepted, no shared package (R11). When a copy in
+own copy — duplication is accepted, no shared package. When a copy in
 another repo drifts from this one, this one wins; re-copy, do not merge.
 
 Surfaces measured (fixtures/ records them):
@@ -31,7 +31,7 @@ named with it must appear NOWHERE in that engine's recorded fixtures, so an
 engine that grows the metric fails here instead of quietly widening the gap.
 Run: python3 tel_schema.py            (report + exit 0/1; gate: tests/tel-schema.sh)
 
-TN2: to_common() is the adapter — it applies an engine's map to a LIVE surface
+to_common() is the adapter — it applies an engine's map to a LIVE surface
 dict with the same specs the validator resolves, so the read path cannot drift
 from the schema. splash-tel renders native AND common through it.
 """
@@ -255,7 +255,7 @@ def check(engine: str, root: Path = HERE) -> list[str]:
 
 
 def to_common(surface: dict, engine: str = "splash") -> dict:
-    """The TN2 adapter: an engine's live surface dict -> the common spine.
+    """The adapter: an engine's live surface dict -> the common spine.
 
     Every field of the spine is a key; the value is the map's resolution on
     the surface, or None — "no value now": a key absent at this instant

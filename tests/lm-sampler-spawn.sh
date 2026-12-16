@@ -1,13 +1,13 @@
 #!/bin/sh
-# tests/lm-sampler-spawn.sh — the LM1 T3 gate: strata-up spawns the recorder.
+# tests/lm-sampler-spawn.sh — the sampler-spawn gate: strata-up spawns the recorder.
 #
 # The ruling: the sampler is local to the *-up runs. strata-up is the strata
 # side's spawn — once the engine is verified (steps 1, 2 and 2b done, every
 # restart path run), the sampler is spawned detached BEFORE the models.json
 # writer: the engine outlives this script even when that write fails, and a
 # running engine is worth recording whether or not pi got its row. The sampler
-# guards itself (a lock beside the observation file, one per engine+port —
-# T2a, on pi-home main), so the spawn is unconditional and a second one exits
+# guards itself (a lock beside the observation file, one per engine+port), so
+# the spawn is unconditional and a second one exits
 # at its door. The gates here: the spawn happens with the right argv, a DRY
 # run never spawns, the launch's exit is untouched by the passenger (a dying
 # sampler cannot fail the up — and strata-up ALWAYS execs pi, so the pin is
@@ -23,8 +23,8 @@
 # the fixture, and the sampler is a fake that records its argv. The fake curl
 # makes the box's resident engines structurally unreachable from this suite.
 #
-# The detached-spawn races this harness already knows about (T2b's first
-# draft): every case gets its OWN sampler log path — a late write can never
+# The detached-spawn races this harness already knows about: every case gets
+# its OWN sampler log path — a late write can never
 # land in another case's file — and presence is an OBSERVED wait, never a
 # sleep.
 

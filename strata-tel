@@ -15,10 +15,10 @@ Polls /metrics and renders a compact dashboard:
     SSD (the post-sleep state: slow, and it never recovers on its own)
   - one minute of history as ASCII sparklines (tok/s, disk MB/s)
 
-The render path carries BOTH views (TN3): the native dashboard above, then the
+The render path carries BOTH views: the native dashboard above, then the
 columnar block of the common telemetry schema (tel_schema.py's spine) — the
 adapter is tel_schema.to_common, the same map the validator pins, so the two
-cannot drift (roadmap R11: this repo carries its own copy of the schema).
+cannot drift — this repo carries its own copy of the schema.
 
 Usage:
   strata-tel                live dashboard, refresh every 1.0s (Ctrl+C quits)

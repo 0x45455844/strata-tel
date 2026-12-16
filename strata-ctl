@@ -1235,7 +1235,7 @@ print(", ".join(key + "=" + str(settings[key]) for key in sorted(settings)))' "$
             echo "sample (none set)"
         fi
         # Context check: the limit lives in the run config, not a flag — read
-        # off whichever spelling the config names (C19: one spelling alone
+        # off whichever spelling the config names (one spelling alone
         # showed nothing for the others).
         want=$(config_ctx "$cfg")
         live_ctx=$(live_max_context)
