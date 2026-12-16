@@ -45,11 +45,13 @@
 #                    user_args over args at every start, so a leftover would
 #                    serve the old window over the order), and stamps
 #                    args_written so the rewrite never reads as a hand edit.
-#                    It is NOT written to models.json: this script never states a
-#                    window. The scout dials the engine on every startup and
-#                    reports the number it really serves, and a row carries one
-#                    only when nothing probes it — then it is its author's, and a
-#                    launch leaves it alone.
+#                    The window it configures is NOT what models.json carries —
+#                    a configured CTX is a request, not the engine's cap. What
+#                    the row carries after a verified up is the SERVED window:
+#                    the engine's own /metrics answer, machine-written
+#                    (engines.md § Context window) — the same number the scout
+#                    dials at every startup. An engine that has not answered
+#                    leaves the row alone, loudly.
 #                    Unset: whatever the config already says.
 #                    An exported CTX is a standing order, so the restart it
 #                    needs is only ever done for a CTX the caller passed, and
@@ -494,6 +496,10 @@ fi
 if cold=$("$STRATA_CTL_DIR/strata-ctl" warm "$PORT" 2>&1); then
     echo "strata-up: $cold"
     "$STRATA_CTL_DIR/strata-ctl" restart "$PORT" || die "server restart failed"
+    # A cold restart re-applies the config, so step 2's read of the served
+    # window is stale here — the row-write below reads it once more. An engine
+    # still mapping the pack answers nothing: the row is left alone, loudly.
+    COLD_RESTARTED=1
 else
     # A wake was seen and the pack survived: worth one line, because it is the
     # answer to "why was the first request slow" before anyone has to ask it.
@@ -530,11 +536,20 @@ fi
 # No samplingParams: sampling truth lives on the server (shared-settings.json,
 # applied by strata-ctl up from the same env vars). If a per-client override
 # is ever wanted, write samplingParams here — the scout's carry-over sends it.
-# No contextWindow either, and for the same kind of reason: the number is not
-# this script's to own. The scout dials Strata on every startup (/v1/status
-# context, /v1/models meta.n_ctx) and a hand-echoed copy of that dial goes stale
-# in silence — see ext-scout `models-json-bootstrap.md`.
-python3 - "$MODELS_JSON" "$PI_PROVIDER_NAME" "$MODEL_ID" "$PORT" "$KEY_REFERENCE" "$VISION" <<'PYWRITER' || die "failed to update models.json"
+# The contextWindow IS stated here — but only as the SERVED window, the
+# engine's own /metrics answer: step 2 read it and re-read it after every
+# restart of its own; a 2b cold restart re-applies the config, so the read is
+# taken once more there. The number the launch CONFIGURED is never what the
+# row carries — a request is not the engine's cap — and an engine that has not
+# answered leaves the row untouched, loudly (ext-scout
+# `models-json-bootstrap.md` § Who may state the context window).
+SERVED_CTX="$LIVE_CTX"
+[ "${COLD_RESTARTED:-0}" = 1 ] && SERVED_CTX="$(live_ctx)"
+if [ -z "$SERVED_CTX" ]; then
+    echo "strata-up: note — the engine answered no context (/metrics); models.json row untouched" >&2
+fi
+
+python3 - "$MODELS_JSON" "$PI_PROVIDER_NAME" "$MODEL_ID" "$PORT" "$KEY_REFERENCE" "$VISION" "$SERVED_CTX" <<'PYWRITER' || die "failed to update models.json"
 import fcntl, json, os, stat, sys, tempfile
 from contextlib import suppress
 from pathlib import Path
@@ -614,10 +629,30 @@ try:
                  "input": ["text", "image"] if vision == "1" else ["text"]}
         entries.append(model)
     provider["models"] = entries
-    # No contextWindow, and no maxTokens: this writer never states a window. The
-    # row it creates is loopback and the scout dials it every startup, so the
-    # number pi compacts on is the one the engine answers with live; a row that
-    # already carries one was typed by someone, and is left exactly as it is.
+    # The served window: the optional seventh arg is the engine's own
+    # /metrics answer the launcher read — never a number the launcher
+    # configured (a request is not the engine's cap). It lands in the row this
+    # launch maintains — the ensured one by construction — replacing whatever
+    # it carried: on a probed row the window is the engine's to state
+    # (ext-scout models-json-bootstrap.md § Who may state the context window).
+    # maxTokens stays unwritten, and every other field and sibling row is as
+    # the author left it.
+    served_ctx = None
+    if len(sys.argv) > 7:
+        try:
+            served_ctx = int(sys.argv[7])
+        except ValueError:
+            served_ctx = None
+        if served_ctx is not None and served_ctx <= 0:
+            served_ctx = None
+    window = None
+    if served_ctx is not None:
+        old = model.get("contextWindow")
+        if old == served_ctx:
+            window = f"contextWindow already {served_ctx} — untouched"
+        else:
+            model["contextWindow"] = served_ctx
+            window = f"contextWindow {old} -> {served_ctx}"
     # Build the new file first and validate it; only then swap, so a
     # failure can never leave the original without its replacement.
     fd, tmp = tempfile.mkstemp(dir=path.parent)
@@ -638,8 +673,9 @@ finally:
     os.close(lock_fd)
 kept = model.get("contextWindow")
 print(f"provider {key} -> {path}: {model_id} (key set, no samplingParams, "
-      + (f"contextWindow {kept} kept as written)" if kept is not None
-         else "no contextWindow — the scout probes the window)"))
+      + (window if window is not None
+         else (f"contextWindow {kept} kept as written)" if kept is not None
+               else "no contextWindow — the engine answered none; the scout probes the window)")))
 PYWRITER
 
 # --- 4. Exec pi wired to it -------------------------------------------------

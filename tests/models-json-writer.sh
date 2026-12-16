@@ -4,19 +4,26 @@
 # What it protects: the row pi resolves its Strata model from. The contract in
 # two sentences — strata-up keeps ONE provider per port and ENSURES the ONE
 # model the run config names in it (add-if-missing: appended when absent, kept
-# as written when present, and no row is ever dropped), and it states the
-# CONTEXT of nothing: sampling is server-side (shared settings), the window is
-# probed. Everything else in the file is the author's, and a launch must leave
-# it alone.
+# as written when present, and no row is ever dropped), and the ENSURE path
+# states the CONTEXT of nothing: sampling is server-side (shared settings).
+# The context-window ruling (engines.md § Context window) amends the regime at
+# the LAUNCH level: the served window — the engine's own /metrics answer,
+# machine-written on every verified up — lands in the row this launch
+# maintains (case 8). Everything else in the file is the author's,
+# and a launch must leave it alone.
 #
 # Three failures it exists to catch, all silent:
 #   * a dropped sibling row: a launch that serves one model must not delete the
 #     rows other authors tuned — one ling spin replaced two qwen rows away and
 #     they were restored by hand from git;
-#   * a `contextWindow` in the row (case 1): every row this writer creates is
-#     loopback by construction, so every one of them is a row the scout probes and
-#     re-registers at startup — see the case for why a number here is the wrong
-#     place for the window.
+#   * the ENSURE path writing a `contextWindow` into a row (case 1): every row
+#     this writer creates is loopback by construction, so every one of them is
+#     a row the scout probes and re-registers at startup — a HAND-TYPED number
+#     there is the wrong place for the window. The context-window ruling amends
+#     the regime at the LAUNCH level: the post-up write (case 8) states the
+#     SERVED window — the engine's own answer, machine-written on every
+#     verified up — which is the fact the scout re-probes from the same
+#     endpoint. The ensure silence stands.
 #   * a provider adopted by PORT ALONE (case 7): on a box that declares a remote
 #     engine under the same port number, that is another Mac's entry, and writing
 #     through it swaps in this box's key and deletes a hand-authored row.
@@ -58,9 +65,14 @@ sed -n "/<<'PYWRITER'/,/^PYWRITER$/p" "$up" | sed '1d;$d' > "$t/writer.py" || ex
 blocks=$(grep -c "PYWRITER" "$up")
 expect "the extraction window is the whole writer (one PYWRITER block)" "$blocks" "2"
 
-run_writer() {  # run_writer <file> <provider> <model> <port> <key-ref> <vision>
-	out=$(python3 "$t/writer.py" "$1" "$2" "$3" "$4" "$5" "$6" 2>&1) \
-		|| { bad "writer exited: $out"; return; }
+run_writer() {  # run_writer <file> <provider> <model> <port> <key-ref> <vision> [served-ctx]
+	if [ "$#" -ge 7 ]; then
+		out=$(python3 "$t/writer.py" "$1" "$2" "$3" "$4" "$5" "$6" "$7" 2>&1) \
+			|| { bad "writer exited: $out"; return; }
+	else
+		out=$(python3 "$t/writer.py" "$1" "$2" "$3" "$4" "$5" "$6" 2>&1) \
+			|| { bad "writer exited: $out"; return; }
+	fi
 }
 
 # get <file> <python expression rooted at the document>
@@ -88,20 +100,27 @@ json.dump({'providers':$2}, open(sys.argv[1],'w'), indent=2)" "$1"
 # already carries one was typed by its author, and this script has no business
 # with it whichever machine the row points at.
 #
-# THE GATE for roadmap G1c: `CTX=128k strata-up` still dials the engine — the
-# ctx write (the flag the config names) and the ctx-drift notes are strata-up's
-# job — but the row it writes carries no number. The launcher knows the context
-# it configured; it does not own the row's window.
+# THE GATE for roadmap G1c, as the context-window ruling amends it:
+# `CTX=128k strata-up` still dials the engine — the ctx write (the flag the
+# config names) and the ctx-drift notes are strata-up's job — but the
+# configured number never reaches the row. What the row may carry is the
+# SERVED window only: the engine's own /metrics answer, machine-written on
+# every verified up (case 8). A configured CTX is a request, not the
+# engine's cap.
 win="$t/window.json"
 run_writer "$win" Strata "unsloth/A:Q4" 8080 'REF' 1
 expect "a created row carries NO contextWindow" \
 	"$(get "$win" "['providers']['Strata']['models'][0].get('contextWindow')")" "null"
 expect "…and no maxTokens either" \
 	"$(get "$win" "['providers']['Strata']['models'][0].get('maxTokens')")" "null"
-expect "…and the launcher hands the writer no context number to write" \
-	"$(grep 'MODELS_JSON' "$up" | grep -c CTX)" "0"
-expect "…and the launcher never assigns the field (the four prose hits aside)" \
-	"$(grep -cF '["contextWindow"]' "$up")" "0"
+expect "…and the only context number the launcher hands the writer is the engine's own read" \
+	"$(grep -c 'SERVED_CTX="\$LIVE_CTX"' "$up")" "1"
+expect "…the writer call carries that served read" \
+	"$(grep 'MODELS_JSON' "$up" | grep -cF '"$SERVED_CTX"')" "1"
+expect "…and no line hands the writer the configured dial" \
+	"$(grep 'MODELS_JSON' "$up" | grep -cF '"$CTX"')" "0"
+expect "…and the writer assigns the field on exactly one path — the served one" \
+	"$(grep -cF '["contextWindow"]' "$up")" "1"
 
 # The dial itself stays: `CTX` is what gets the engine to serve the window in the
 # first place, so a suite that only checks the row would pass a launch that
@@ -112,7 +131,8 @@ says "and the writer still says it wrote no sampling" "no samplingParams"
 
 # The other half of the same silence: this script neither states the window nor
 # wipes one. A row that had none must still have none after a re-point — the
-# create path is not the only one that writes a row.
+# create path is not the only one that writes a row. (The served call, case 8,
+# is the one exception, and only on the row that names the served id.)
 plain="$t/window-plain.json"
 write_fixture "$plain" "{'Strata':{'baseUrl':'http://127.0.0.1:8080/v1','apiKey':'k','models':[\
 {'id':'unsloth/A:Q4','samplingParams':{'temperature':0.5}}]}}"
@@ -276,6 +296,75 @@ expect "a launch with nowhere to write exits non-zero" "$([ $rc -ne 0 ] && echo 
 says "…naming both entries it refused" "refusing to overwrite either"
 expect "…and leaves models.json byte-identical" \
 	"$(shasum "$double" | cut -d' ' -f1)" "$before"
+
+# --- 8. The post-up row-write: the SERVED window, machine-written -----------
+# The amendment to case 1's regime: the launcher hands the writer the window
+# the engine itself answered (/metrics engine.max_context — the number the
+# scout's /v1/models meta.n_ctx derives from) — never the CTX it configured.
+# It lands in the row this launch maintains (the ensured one by construction),
+# replacing whatever it carried: on a probed row the window is the engine's to
+# state (ext-scout models-json-bootstrap.md § Who may state the context window).
+# Everything else — the hand-authored sampling, maxTokens, the sibling rows —
+# stays as written. The scout re-probes the same fact at session start; two
+# writers, one source, the same number.
+served="$t/served.json"
+write_fixture "$served" "{'Strata':{'baseUrl':'http://127.0.0.1:8080/v1','apiKey':'k','models':[\
+{'id':'unsloth/A:Q4','samplingParams':{'temperature':0.5}},\
+{'id':'unsloth/OLD:Q3','contextWindow':999999}]}}"
+run_writer "$served" Strata "unsloth/A:Q4" 8080 k 1 262144
+expect "the served window lands in the row that names the served id" \
+	"$(get "$served" "['providers']['Strata']['models'][0]['contextWindow']")" "262144"
+expect "…and the hand-authored sampling still survives it" \
+	"$(get "$served" "['providers']['Strata']['models'][0]['samplingParams']")" \
+	'{"temperature": 0.5}'
+expect "…the sibling row's hand-typed window is untouched" \
+	"$(get "$served" "['providers']['Strata']['models'][1]['contextWindow']")" "999999"
+says "…and says what it wrote" "contextWindow None -> 262144"
+
+# A fresh box: the call ensures the stub row AND lands the window in one write —
+# the served row exists by construction, so there is no note-and-skip path here
+# (unlike a separate post-up call, splash-up's shape: its floor call runs before
+# the engine up, strata-up's runs after).
+fresh_served="$t/served-fresh.json"
+run_writer "$fresh_served" Strata "unsloth/A:Q4" 8080 k 1 262144
+expect "a fresh box gets the stub row AND the served window in one write" \
+	"$(get "$fresh_served" "['providers']['Strata']['models'][0]['contextWindow']")" "262144"
+
+# A stale or hand-typed window on the SERVED row is replaced: the write IS the
+# enforcement — pi's compaction never disagrees with the engine's cap.
+stale="$t/served-stale.json"
+write_fixture "$stale" "{'Strata':{'baseUrl':'http://127.0.0.1:8080/v1','apiKey':'k','models':[\
+{'id':'unsloth/A:Q4','contextWindow':200000,'maxTokens':4096}]}}"
+run_writer "$stale" Strata "unsloth/A:Q4" 8080 k 1 262144
+expect "a hand-typed window on the served row is replaced by the engine's answer" \
+	"$(get "$stale" "['providers']['Strata']['models'][0]['contextWindow']")" "262144"
+expect "…while maxTokens — not this writer's to state — survives" \
+	"$(get "$stale" "['providers']['Strata']['models'][0]['maxTokens']")" "4096"
+says "…and says so" "contextWindow 200000 -> 262144"
+
+# An agreeing window changes nothing.
+run_writer "$served" Strata "unsloth/A:Q4" 8080 k 1 262144
+says "an agreeing served window says untouched" "already 262144 — untouched"
+expect "…and leaves the value as it is" \
+	"$(get "$served" "['providers']['Strata']['models'][0]['contextWindow']")" "262144"
+
+# The engine answered nothing (the empty arg is the launcher's note path): the
+# row is left exactly as the ensure path finds it, window and all.
+silent_row="$t/served-silent.json"
+write_fixture "$silent_row" "{'Strata':{'baseUrl':'http://127.0.0.1:8080/v1','apiKey':'k','models':[\
+{'id':'unsloth/A:Q4','contextWindow':200000}]}}"
+run_writer "$silent_row" Strata "unsloth/A:Q4" 8080 k 1 ""
+expect "an empty served arg states no window" \
+	"$(get "$silent_row" "['providers']['Strata']['models'][0]['contextWindow']")" "200000"
+says "…and says the number in the row is the author's, not its own" "kept as written"
+
+# A non-numeric arg is the same silence: nothing the engine did not answer.
+bad_arg="$t/served-bad.json"
+write_fixture "$bad_arg" "{'Strata':{'baseUrl':'http://127.0.0.1:8080/v1','apiKey':'k','models':[\
+{'id':'unsloth/A:Q4'}]}}"
+run_writer "$bad_arg" Strata "unsloth/A:Q4" 8080 k 1 "256k"
+expect "a non-numeric served arg states no window" \
+	"$(get "$bad_arg" "['providers']['Strata']['models'][0].get('contextWindow')")" "null"
 
 echo
 [ $fail -eq 0 ] && echo "ALL PASS" || echo "FAILED"
