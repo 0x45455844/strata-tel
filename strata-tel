@@ -89,7 +89,7 @@ def num(value, fmt: str = "{}") -> str:
 
 
 def gb(nbytes) -> str:
-    """Bytes as GiB, splash-tel style."""
+    """Bytes as GiB."""
     if isinstance(nbytes, (int, float)) and not isinstance(nbytes, bool):
         return f"{nbytes / 2**30:6.2f} G"
     return "    ?  "

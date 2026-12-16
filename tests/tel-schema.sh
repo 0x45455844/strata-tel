@@ -1,9 +1,9 @@
 #!/bin/sh
 # tests/tel-schema.sh — the schema gate: the common telemetry schema's validator is
-# green against the three recorded fixtures, and it FAILS when it should — a
-# broken path, a dropped mapping, and a stale ABSENT (an engine that grew the
-# metric without the schema moving) each turn the validator red. No engine, no
-# server: the fixtures are the surfaces.
+# green against the recorded fixture, and it FAILS when it should — a broken
+# path, a dropped mapping, and a stale ABSENT (the engine grew the metric
+# without the schema moving) each turn the validator red. No engine, no
+# server: the fixture is the surface.
 
 set -u
 
@@ -34,25 +34,21 @@ PY
 
 V() { root=$repo; if [ $# -ge 1 ]; then root=$1; shift; fi; python3 "$scratch/run.py" "$repo" "$root" "$@"; }
 
-echo "== the validator is green against the recorded fixtures =="
-out=$(V 2>&1) && ok "all three engines: coverage-or-ABSENT on every field" \
-               || bad "validator red on the recorded fixtures: $out"
-
-echo "== splash's /metrics companion is recorded Prometheus text =="
-grep -q '^# TYPE splash_' "$repo/fixtures/splash_metrics.txt" \
-    && ok "series lines with TYPE headers present" || bad "splash_metrics.txt is not the surface"
+echo "== the validator is green against the recorded fixture =="
+out=$(V 2>&1) && ok "coverage-or-ABSENT on every field" \
+               || bad "validator red on the recorded fixture: $out"
 
 echo "== a broken mapped path turns the validator red =="
 rm -rf "$scratch/mut"; cp -R "$repo/fixtures" "$scratch/mut"
-python3 - "$scratch/mut/splash_status.json" <<'PY'
+python3 - "$scratch/mut/strata_metrics.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
-del d["metrics"]["decode_tokens_per_second"]
+del d["live"]["tok_s"]
 json.dump(d, open(p, "w"))
 PY
-V "$scratch/mut" splash >/dev/null 2>&1 \
-    && bad "a missing metrics.decode_tokens_per_second passed" \
+V "$scratch/mut" strata >/dev/null 2>&1 \
+    && bad "a missing live.tok_s passed" \
     || ok "decode_tok_s with its source deleted: red"
 
 echo "== a dropped mapping turns the validator red =="
@@ -62,24 +58,24 @@ sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("tel_schema", sys.argv[1] + "/tel_schema.py")
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-del mod.ENGINES["splash"]["map"]["ttft_ms"]
-sys.exit(0 if not mod.check("splash") else 1)
+del mod.ENGINES["strata"]["map"]["cache_hits"]
+sys.exit(0 if not mod.check("strata") else 1)
 PY
 python3 "$scratch/drop.py" "$repo" >/dev/null 2>&1 \
     && bad "a field with no mapping at all passed" \
-    || ok "ttft_ms unmapped: red"
+    || ok "cache_hits unmapped: red"
 
 echo "== a stale ABSENT turns the validator red =="
 rm -rf "$scratch/mut2"; cp -R "$repo/fixtures" "$scratch/mut2"
-python3 - "$scratch/mut2/kapi_status_busy.json" <<'PY'
+python3 - "$scratch/mut2/strata_metrics.json" <<'PY'
 import json, sys
 p = sys.argv[1]
 d = json.load(open(p))
-d["engine"]["ttft_ms"] = {"p50": 12.0}   # kapitsa grew TTFT; the schema must notice
+d["ttft_ms"] = {"p50": 12.0}   # the engine grew TTFT; the schema must notice
 json.dump(d, open(p, "w"))
 PY
-V "$scratch/mut2" kapitsa >/dev/null 2>&1 \
-    && bad "kapitsa growing a ttft key passed under the ABSENT declaration" \
+V "$scratch/mut2" strata >/dev/null 2>&1 \
+    && bad "the engine growing a ttft key passed under the ABSENT declaration" \
     || ok "engine grew ttft_ms while the field says ABSENT: red"
 
 echo
