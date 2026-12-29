@@ -4,7 +4,16 @@
 # One command: resolve the run config, write the Strata provider + API key
 # into pi's models.json, make sure the Strata server is up on $PORT
 # (delegated to strata-ctl up, which applies the sampling env vars to the
-# server's shared settings first), and exec pi wired to it.
+# server's shared settings first). Then what happens depends on one thing:
+#
+#   no arguments  -> STOP. Print what the engine verified it serves and the `pi`
+#                   line that would start a session on it, and exit 0. This is
+#                   what the script is used for day to day: pick the engine,
+#                   with less typing than strata-ctl. Its last act used to be
+#                   `exec pi`, so the launch came bundled with a session that
+#                   was then started again.
+#   any argument  -> exec pi wired to it, with your arguments:
+#                   strata-up --continue
 #
 # Keys (env vars):
 #   PORT             server port, default 8080 (8100 is another server's port on
@@ -104,7 +113,15 @@
 # engine cannot serve the turn in flight anyway (strata-ctl warm is the check;
 # STRATA_WARM=0 turns it off, PORT=8123 moves off a shared port).
 #
-# Extra arguments are passed to pi:  strata-up --continue
+# Extra arguments are passed to pi, and their PRESENCE is what makes this
+# script exec pi at all:  strata-up --continue. With no arguments it stops at
+# the engine.
+#
+# -h / --help anywhere in the arguments print the usage summary and exit 0
+# WITHOUT TOUCHING ANYTHING: no key, no models.json write, no server verb.
+# This script's first act used to be destructive and its arguments were read
+# last, handed to pi, so `strata-up --help` wrote models.json and STARTED the
+# engine before any help appeared. For pi's own help, run pi.
 #
 # NOTE: the server outlives this script and terminal; manage it with
 # strata-ctl (status / stop / restart / logs).
@@ -112,6 +129,60 @@
 set -u
 
 die() { echo "strata-up: $*" >&2; exit 1; }
+
+# --- 0. Read the arguments BEFORE anything is touched -------------------------
+#
+# Everything below this point has side effects: the writer re-points this box's
+# models.json row, `strata-ctl up` starts (and restarts) a server, and step 2
+# RESTARTS one when the resident model is not the resolved one. None of that
+# used to look at "$@" — the arguments were read once, at the very end, and
+# handed to pi. So a flag that meant "show me how to use this" performed the
+# whole launch instead. Help is read first and returns first.
+usage() {
+    cat <<'USAGE_EOF'
+strata-up — make sure the Strata server is up on the port you ask for (`PORT`,
+default 8080) and point pi's models.json row for this box at what it serves.
+Then it stops — unless you hand it arguments.
+
+  strata-up              bring the engine up, verify what it serves, print the
+                         `pi` line that would start a session on it, and exit.
+                         No tty: the port's live model (or a single config);
+                         on a terminal: the menu
+  strata-up <args...>    with ANY argument it also execs pi, wired to this
+                         engine, with your arguments — this script takes no
+                         flags of its own except the two below
+  -h, --help             this text, and NOTHING else: no key, no models.json
+                         write, no server verb
+
+Configuration is by environment, not by flag:
+  STRATA_MODEL    the run config tag (strata-<tag>.json's stem minus 'strata-').
+                  Unset with one config: that one. Unset with several: on a
+                  terminal, the menu; off a terminal, what the port serves
+  PORT            server port, default 8080
+  TEMPERATURE / TOP_P / TOP_K / SEED / MAX_TOKENS / REASONING_EFFORT
+                  sampling — server-side truth, applied to shared-settings.json
+  THINKING        pi thinking level: off|minimal|low|medium|high|xhigh|max,
+                  default medium
+  CTX             the context to serve: 65536 | 128k | 256k | 1m; applied to the
+                  run config by strata-ctl up
+  STRATA_UP_DRY   set to anything: make the choice, print it, stop there
+  CONV_CACHE_MIB / CONV_CACHE_SLOTS / CONV_CACHE_MIN_FREE_MIB /
+                  CONV_CACHE_MIN_TOKENS / CONV_CACHE_PARK_GAIN
+                  parked-conversation cache in host RAM — see strata-ctl help
+  PI_PROVIDER_NAME     models.json provider, default Strata
+  STRATA_UP_WAIT   seconds to wait for an up-but-still-loading server to report
+                  its model id when stdin is not a terminal, default 180
+  STRATA_HOME     the Strata install, default ~/.tools/strata
+  LM_SAMPLER      the observation recorder spawned after a verified up
+                  (default $HOME/.pi/scripts/lm-sampler)
+  Full text: the header of this script, and `strata-ctl help`.
+USAGE_EOF
+}
+for su_arg in "$@"; do
+    case "$su_arg" in
+        -h|--help) usage; exit 0 ;;
+    esac
+done
 
 PORT="${PORT:-8080}"
 STRATA_HOME="${STRATA_HOME:-$HOME/.tools/strata}"
@@ -515,9 +586,9 @@ fi
 # observation file, one per engine+port), so when one is already alive this
 # spawn exits at its door — cheap, and never a duplicate writer. Before step 3
 # on purpose: the engine outlives this script even when the models.json write
-# below fails, and a running engine is worth recording whether or not pi got
+# below fails, and a running engine is worth recording whether or not pi gets
 # its row. Detached: the subshell reparents the sampler, so step 4's exec pi
-# cannot take it down. Politeness: a missing sampler is a note, never a
+# (or this script's exit) cannot take it down. Politeness: a missing sampler is a note, never a
 # failure — the launch is about the engine.
 LM_SAMPLER="${LM_SAMPLER:-$HOME/.pi/scripts/lm-sampler}"
 if [ -x "$LM_SAMPLER" ]; then
@@ -679,6 +750,18 @@ print(f"provider {key} -> {path}: {model_id} (key set, no samplingParams, "
                else "no contextWindow — the engine answered none; the scout probes the window)")))
 PYWRITER
 
-# --- 4. Exec pi wired to it -------------------------------------------------
+# --- 4. With arguments: exec pi on it. Without: stop at the engine. -------------
+#
+# The launch used to end in a session nobody asked for. No arguments means
+# "bring this engine up on this port with this model" — the short spelling of
+# `strata-ctl up` that also fixes the models.json row — and it is over once the
+# engine is verified. Arguments ARE the request for a session, so the conductor
+# still builds the delegate's launch line out of pi flags (`-p`, `--tools`,
+# `--extension`, `--no-mcp`) and hands them here.
+if [ "$#" -eq 0 ]; then
+    echo "strata-up: :$PORT is up and serving $MODEL_ID"
+    echo "strata-up: to start a session on it: pi --provider $PI_PROVIDER_NAME --model '$MODEL_ID' --thinking $THINKING"
+    exit 0
+fi
 command -v pi >/dev/null 2>&1 || die "pi not found in PATH"
 exec pi --provider "$PI_PROVIDER_NAME" --model "$MODEL_ID" --thinking "$THINKING" "$@"

@@ -137,7 +137,7 @@ _run_up() {
              CTL_LOG="$box/ctl.log" PI_LOG="$box/pi.log" \
              PORT=8080 STRATA_MODEL=testtag STRATA_HOME="$box/home" \
              "$@" \
-             sh "$box/bin/strata-up" ) >"$box/out" 2>&1
+             sh "$box/bin/strata-up" --continue ) >"$box/out" 2>&1
     echo "$?" >"$box/rc"
 }
 

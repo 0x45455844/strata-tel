@@ -10,10 +10,11 @@
 # the spawn is unconditional and a second one exits
 # at its door. The gates here: the spawn happens with the right argv, a DRY
 # run never spawns, the launch's exit is untouched by the passenger (a dying
-# sampler cannot fail the up — and strata-up ALWAYS execs pi, so the pin is
-# that pi still runs), a MISSING sampler is a note on stderr and never a
-# launch failure, and a mutated launcher whose spawn door never opens is red
-# for the right reason.
+# sampler cannot fail the up — and strata-up execs pi when it is given any
+# argument, so the pin is that pi still runs), a MISSING sampler is a note on
+# stderr and never a launch failure, and a mutated launcher whose spawn door
+# never opens is red for the right reason. The launcher stops at the engine
+# with no arguments (the no-args stop is pinned by its own case below).
 #
 # Nothing here touches a real engine, key store, or models.json: strata-ctl
 # and curl are fakes in a fixture bin (the fake curl answers NOTHING — every
@@ -83,7 +84,8 @@ EOF
 
 cat >"$box/bin/pi" <<'EOF'
 #!/bin/sh
-# fake pi: records the argv it was exec'd with (strata-up ALWAYS ends here)
+# fake pi: records the argv it was exec'd with (strata-up execs pi on any
+# argument — the two-step launch or the no-args stop never reach it)
 printf '%s\n' "$*" >>"$PI_LOG"
 exit 0
 EOF
@@ -97,12 +99,15 @@ STRATA_UP_DRY=""
 
 run() {
     rm -f "$box/ctl.log" "$box/pi.log" "$SAMPLER_LOG"
+    # default: ONE argument — a pi-requesting one (strata-up execs pi when
+    # handed one); callers with no arguments pass "" explicitly.
+    if [ $# = 0 ]; then args="--continue"; else args="$1"; fi
     env -i PATH="$box/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$box/home" \
         STRATA_HOME="$STRATA_HOME" PI_CODING_AGENT_DIR="$box/agent" \
         CTL_LOG="$box/ctl.log" PI_LOG="$box/pi.log" SAMPLER_LOG="$SAMPLER_LOG" \
         PORT="$PORT" LM_SAMPLER="$LM_SAMPLER" \
         ${STRATA_UP_DRY:+STRATA_UP_DRY="$STRATA_UP_DRY"} \
-        sh "$SUS" </dev/null 2>&1
+        sh "$SUS" $args </dev/null 2>&1
 }
 verbs() { [ -f "$box/ctl.log" ] && cat "$box/ctl.log"; }
 sampler_log() { [ -f "$SAMPLER_LOG" ] && cat "$SAMPLER_LOG" || true; }
@@ -173,6 +178,40 @@ out=$(run); rc=$?
 [ ! -f "$SAMPLER_LOG" ] \
     && ok "nothing was spawned — case A's pin fails on exactly this, for the right reason" \
     || bad "the mutated launcher spawned anyway: '$(sampler_log)'"
+
+echo "== F: no arguments — stop at the engine, never exec pi =="
+LM_SAMPLER="$box/bin/fake-lm-sampler"; SUS="$box/bin/strata-up"; STRATA_UP_DRY=""; SAMPLER_LOG="$box/sampler-f.log"
+out=$(run ""); rc=$?
+[ "$rc" -eq 0 ] && ok "exit 0 — the stop is a success" || bad "exit $rc: $out"
+case "$out" in *"is up and serving a/Fixture:V1"*) ok "the stop printed what the engine serves";; *) bad "no stop line: $out";; esac
+case "$out" in *"to start a session on it: pi "*) ok "the stop prints the pi line that would start a session";; *) bad "no pi-line hint: $out";; esac
+[ ! -f "$box/pi.log" ] && ok "pi never ran — the no-args stop does not start a session"     || bad "pi ran on a no-args stop: $(cat "$box/pi.log")"
+wait_for_sampler
+[ -f "$SAMPLER_LOG" ] && ok "the recorder still rode the verified up" \
+    || bad "no recorder on the no-args path: $(sampler_log)"
+echo "== G: -h prints the usage and touches nothing =="
+gbox="$scratch/g-box"
+mkdir -p "$gbox/home" "$gbox/agent" "$gbox/bin"
+cp "$repo/strata-up" "$gbox/bin/strata-up"
+for f in strata-ctl curl fake-lm-sampler pi; do cp "$box/bin/$f" "$gbox/bin/$f"; done
+mkdir -p "$gbox/home/terminal"
+printf '{"model_name": "a/Fixture:V1"}\n' >"$gbox/home/terminal/strata-fixture.json"
+G_HOME="$gbox/home"
+# install-dir resolves STRATA_HOME/terminal; warm/up are never reached on the
+# help path, so the fakes just have to exist for the copy.
+out=$(env -i PATH="$gbox/bin:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$G_HOME" \
+    STRATA_HOME="$G_HOME" PI_CODING_AGENT_DIR="$gbox/agent" \
+    CTL_LOG="$gbox/ctl.log" PI_LOG="$gbox/pi.log" SAMPLER_LOG="$gbox/sampler.log" \
+    PORT="$PORT" LM_SAMPLER="$gbox/bin/fake-lm-sampler" \
+    sh "$gbox/bin/strata-up" -h </dev/null 2>&1); rc=$?
+[ "$rc" -eq 0 ] && ok "exit 0 on -h" || bad "exit $rc: $out"
+case "$out" in *"strata-up — "*) ok "usage printed";; *) bad "no usage: $out";; esac
+[ ! -s "$gbox/ctl.log" ] && ok "-h never reached a server verb" \
+    || bad "-h touched the engine: $(cat "$gbox/ctl.log")"
+[ ! -f "$gbox/agent/models.json" ] && ok "-h wrote nothing to models.json" \
+    || bad "-h wrote models.json"
+[ ! -f "$gbox/pi.log" ] && ok "-h never exec'd pi" || bad "-h exec'd pi"
+[ ! -f "$gbox/sampler.log" ] && ok "-h spawned no recorder" || bad "-h spawned a recorder"
 
 echo
 if [ "$fails" -eq 0 ]; then
