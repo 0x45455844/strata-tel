@@ -4,8 +4,9 @@
 #
 # What it does:
 #   1. checks the box (arm64, macOS 15+, git, python3)
-#   2. links the scripts from this repo into ~/.local/bin (symlinks, so a repo
-#      edit or commit is live on PATH at once and an install cannot go stale)
+#   2. links the scripts from this repo into $PIBAR_CTL (default ~/.local/bin)
+#      (symlinks, so a repo edit or commit is live on PATH at once and an
+#      install cannot go stale)
 #   3. the one-time engine install, if $STRATA_HOME is missing:
 #        git clone https://github.com/Niko1221/Strata  ~/.tools/strata
 #        cd ~/.tools/strata && ./setup.sh --yes --model <PACK> --context <CTX>
@@ -51,7 +52,9 @@ ram_gb=$(( $(sysctl -n hw.memsize) / 1024 / 1024 / 1024 ))
 echo "==> box: $(sysctl -n machdep.cpu.brand_string), ${ram_gb} GB, macOS $(sw_vers -productVersion)"
 
 SRC_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-DEST_DIR="$HOME/.local/bin"
+# The one key-command home: $PIBAR_CTL when the box sets it, ~/.local/bin
+# otherwise — the same directory pibar resolves ctls from.
+DEST_DIR="${PIBAR_CTL:-$HOME/.local/bin}"
 for script in strata-ctl strata-up strata-tel strata-prune strata-build; do
     [ -f "$SRC_DIR/$script" ] || die "missing $script next to setup.sh"
 done
