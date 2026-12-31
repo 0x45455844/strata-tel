@@ -39,8 +39,9 @@ the OS file cache. It is required, not a knob. Budget disk for it.
 
 ```sh
 git clone <this repo> ~/.tools/strata-tel && cd ~/.tools/strata-tel
-./setup.sh                       # links the scripts into ~/.local/bin, then
-                                 # asks about the one-time engine install
+./setup.sh                       # links the scripts into $PIBAR_CTL
+                                 # (default ~/.local/bin), then asks about
+                                 # the one-time engine install
 ./setup.sh INSTALL=1             # ...and runs it (model download + build +
                                  # first start; tens of GB, ~15 min build)
 ```
