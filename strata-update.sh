@@ -64,7 +64,7 @@ while [ $# -gt 0 ]; do
             shift
             [ $# -gt 0 ] && [ -n "$1" ] || { echo "strata-update: --ref needs a value (--ref v0.2.44)"; exit 2; }
             TARGET=$1 ;;
-        -h|--help)  sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)  awk 'NR>1 && /^set -eu/{exit} NR>1{sub(/^# ?/, ""); print}' "$0"; exit 0 ;;
         # a flag that is not one of the above must not become the target ref
         -*) echo "strata-update: unknown flag $1 (--help lists them)"; exit 2 ;;
         *)  if [ "$RUN_MODE" = rollback ] && [ -z "$ROLLBACK_REF" ]; then ROLLBACK_REF=$1
@@ -152,9 +152,9 @@ run git tag "$BK" HEAD
 echo "  left tree tagged $BK (rollback: strata-update.sh --rollback $BK)"
 
 # ---- 3. the new tree --------------------------------------------------------
-# A catch-up is merged in a throwaway worktree, and git refuses to check out a branch
-# another worktree holds, so that worktree goes away first - only when it is clean, and
-# only after saying which one it is removing.
+# A branch target may be checked out in another worktree, and git refuses to check
+# out a branch another worktree holds, so that worktree goes away first — only when
+# it is clean, and only after saying which one it is removing.
 log "Release the worktree holding $TARGET"
 WT=$(git worktree list --porcelain | awk -v ref="refs/heads/$TARGET" '
     $1 == "worktree" { w = $2 } $1 == "branch" && $2 == ref { print w }')
@@ -332,10 +332,10 @@ else
     VER=$("$ENGINE_EXE" --version 2>&1 | head -1)
     echo "  $VER"
     if [ -n "$WANT" ] && ! printf '%s' "$VER" | grep -q "$WANT"; then
-        echo "  expected engine $WANT (STRATA_VERSION in the metal CMakeLists), got: $VER"; exit 1
+        echo "  expected engine $WANT (STRATA_METAL_VERSION in the metal CMakeLists), got: $VER"; exit 1
     fi
     # --version, not --help: strata_vision.cpp knows --version and answers 2 for anything else, so a --help probe
-    # fails on a perfectly good encoder and stops the update before the baseline move
+    # fails on a perfectly good encoder and stops the update before the start
     "$VISION_EXE" --version >/dev/null 2>&1 || { echo "  the image encoder does not run: $VISION_EXE"; exit 1; }
     echo "  engine and encoder answer; the model is loaded by the start, which is a step of its own"
 fi
