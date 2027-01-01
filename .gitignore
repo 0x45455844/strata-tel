@@ -1,2 +1,8 @@
+# Per-box model menu and tuning values (gitignored — hardware differs per box).
+models.list
+tune.local
+tune.local.*
+# Session scratch (handoffs, detached-run logs).
+.scratch/
 .DS_Store
 __pycache__/

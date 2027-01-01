@@ -1,7 +1,3 @@
-<!-- budget: ≤ 300 lines / 20 KB — read whole by whoever sets up or catches up a Mac.
-     At 299 / 18.8 KB → ok, 1 line of headroom under the cap.
-     Check: ~/.pi/scripts/doc-budget -->
-
 # strata-tel
 
 The Strata + pi toolchain for Apple silicon Macs: a local
@@ -38,7 +34,7 @@ the OS file cache. It is required, not a knob. Budget disk for it.
 ## Install
 
 ```sh
-git clone <this repo> ~/.tools/strata-tel && cd ~/.tools/strata-tel
+git clone https://github.com/0x45455844/strata-tel.git ~/.tools/strata-tel && cd ~/.tools/strata-tel
 ./setup.sh                       # links the scripts into $PIBAR_CTL
                                  # (default ~/.local/bin), then asks about
                                  # the one-time engine install
@@ -206,30 +202,30 @@ launcher and `strata-ctl key` owns the secret, so there is nothing to capture.
 ground truth, so an orphaned server from a crashed terminal is still
 manageable.
 
-## Catching up with upstream
+## Updating the engine
 
-Upstream (`Niko1221/Strata`) moves daily; our fork is `0x45455844/strata` and
-our patches are exactly `git log upstream/main..next` (the engine disk I/O
-telemetry, the fork notes, two `.gitignore` locks). Two steps, because the
-engine that answers this session is the one being replaced:
+The engine checkout is stock upstream (`Niko1221/Strata`) — strata-tel needs
+no fork or patch: it reads only the engine's own `/health`, `/status`,
+`/metrics` and `/v1/*` surfaces, and builds with upstream's own
+`engine/metal/setup_mac.py`. Updating is one script, run with nothing
+serving (the engine answering this session is the one being replaced):
 
-1. **Merge, while the engine runs** — in a throwaway worktree, so the live tree
-   is never touched: `git worktree add -b catchup/<ver> ~/.tools/strata-catchup
-   next`, `git merge upstream/main`, resolve, run the tests, commit. Expect the
-   tree to move under you (0.2.16 moved `serve/` to `terminal/serve/` and the
-   engine to `engine/`), which shows up as modify/delete conflicts on our
-   patched files: re-apply the patch at the new path, or drop it if upstream
-   deleted the file for good.
-2. **Cut over, with nothing running** — `strata-ctl stop`, quit pi, then
-   `strata-update.sh --ref catchup/<ver>`. It tags the tree it leaves, builds
-   `terminal/.venv` and both engines, moves the run configs into `terminal/`
-   with their internal paths re-written, smokes `--version` against the version
-   `engine/CMakeLists.txt` declares, and starts the server. It leaves `next` on
-   the merged branch, so the next catch-up seeds from the tree you now run, and
-   it refuses a target at or behind the live tree (`--rollback` is the way back).
+```sh
+git -C ~/.tools/strata fetch origin        # make origin/main current
+strata-ctl stop                             # nothing resident, then quit pi
+./strata-update.sh                          # default: origin/main (latest)
+./strata-update.sh --ref v0.2.44            # or pin a release tag / sha
+strata-ctl up                               # when you want it serving again
+```
 
-The old tree's `.venv` and `build-metal/` are left in place, so
-`strata-update.sh --rollback` is a checkout and a start, not a rebuild.
+`strata-update.sh` tags the tree it leaves (a `pre-*` tag), checks out the
+target, rebuilds `terminal/.venv` and both engines, moves the run configs
+into `terminal/` with their internal paths re-written, and smokes
+`--version` against the version `engine/metal/CMakeLists.txt` declares. It
+refuses a target at or behind the live tree, and `--dry-run` prints the
+plan without changing anything. The old tree's `.venv` and `build-metal/`
+are left in place, so `strata-update.sh --rollback` is a checkout and a
+start, not a rebuild.
 
 ## Gotchas
 

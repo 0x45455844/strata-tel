@@ -1,13 +1,15 @@
 #!/bin/sh
-# strata-update.sh — move ~/.tools/strata onto a newer Strata, rebuild the Mac
-# engines, and move the baseline branch.
+# strata-update.sh — move ~/.tools/strata onto a newer stock Strata, rebuild
+# the Mac engines, and stop. Serving is `strata-ctl up $PORT`, run when you
+# want it; `--up` chains it onto the end.
 #
 # In order: refuse while an engine is resident; tag the commit being left; check out
 # the target ref; build terminal/.venv (0.2.16 moved the Terminal into terminal/) and
 # install its packages; move the run configs there and re-path the layout inside them;
 # compile the Metal engine and the image encoder with upstream's own builder through
-# strata-build; smoke the two binaries; move the baseline branch; stop. Serving is
-# `strata-ctl up $PORT`, run when you want it; `--up` chains it onto the end.
+# strata-build; smoke the two binaries; stop. The checkout is stock
+# (https://github.com/Niko1221/Strata) — no fork, no patches: strata-tel reads only
+# the engine's own /health, /status, /metrics and /v1/* surfaces.
 #
 # RUN IT AFTER QUITTING PI, with `strata-ctl stop` already done. The engine answering
 # this session is the one being replaced, and the server lazy-imports serve/*.py and
@@ -15,7 +17,7 @@
 # with nothing running.
 #
 #   strata-update.sh                        catch up to the default ref ($TARGET)
-#   strata-update.sh --ref catchup/0.2.16   an explicit ref (branch, tag, sha)
+#   strata-update.sh --ref v0.2.44          an explicit ref (branch, tag, sha)
 #   strata-update.sh --dry-run              print the plan, change nothing
 #   strata-update.sh --force                stop a running server/engine first, and
 #                                           accept a target at or behind the live tree
@@ -23,10 +25,10 @@
 #   strata-update.sh --rollback [REF]       go back to REF (default: the newest
 #                                           pre-* tag this script made) and serve
 #
-# The default target is `next`, the fork's own baseline. A finished catch-up moves `next`
-# up to the merged branch it just cut over to, so the default keeps meaning "the newest
-# tree we run"; a target at or behind what is checked out is refused, because that is
-# --rollback's job and it says so.
+# The default target is `origin/main` — latest stock upstream. Fetch first
+# (`git -C $STRATA_HOME fetch origin`) so the ref is current. A target at or
+# behind what is checked out is refused, because that is --rollback's job and
+# it says so.
 #
 # Nothing secret is in here: the API key belongs to `strata-ctl key`, and the server is
 # started by `strata-ctl up`, which already knows the config, the port and the sampling
@@ -41,7 +43,7 @@ set -eu
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO="${STRATA_HOME:-$HOME/.tools/strata}"
 CTL="$SELF_DIR/strata-ctl"
-TARGET="${STRATA_UPDATE_REF:-next}"
+TARGET="${STRATA_UPDATE_REF:-origin/main}"
 PORT="${STRATA_PORT:-8080}"
 LOG_DIR="$HOME/Library/Logs/strata"
 TS=$(date +%Y%m%d-%H%M%S)
@@ -60,9 +62,9 @@ while [ $# -gt 0 ]; do
         --rollback) RUN_MODE=rollback ;;
         --ref)
             shift
-            [ $# -gt 0 ] && [ -n "$1" ] || { echo "strata-update: --ref needs a value (--ref catchup/0.2.16)"; exit 2; }
+            [ $# -gt 0 ] && [ -n "$1" ] || { echo "strata-update: --ref needs a value (--ref v0.2.44)"; exit 2; }
             TARGET=$1 ;;
-        -h|--help)  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)  sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         # a flag that is not one of the above must not become the target ref
         -*) echo "strata-update: unknown flag $1 (--help lists them)"; exit 2 ;;
         *)  if [ "$RUN_MODE" = rollback ] && [ -z "$ROLLBACK_REF" ]; then ROLLBACK_REF=$1
@@ -122,8 +124,6 @@ if [ "$RUN_MODE" = update ] && git merge-base --is-ancestor "$TARGET" HEAD 2>/de
         echo "already at $(git rev-parse --short HEAD): $TARGET is the checked-out tree, nothing to move."
     else
         echo "$TARGET is behind the checked-out tree ($(git rev-parse --short HEAD)): this would move backwards."
-        newer=$(git for-each-ref --sort=-committerdate --format='%(refname:short)' refs/heads/catchup/ | head -1)
-        [ -n "$newer" ] && echo "  newest catch-up branch here: $newer"
         echo "  to go back on purpose: strata-update.sh --rollback $TARGET"
     fi
     [ "$FORCE" = 1 ] || exit 1
@@ -143,7 +143,7 @@ FROM=$(git rev-parse --short HEAD)
 TO=$(git rev-parse --short "$TARGET^{commit}")
 echo "  from $FROM ($(git describe --tags --always 2>/dev/null))"
 echo "  to   $TO ($(git log -1 --format=%s "$TARGET" | cut -c1-70)...)"
-echo "  our commits on top of upstream there: $(git rev-list --count "$TARGET" --not upstream/main 2>/dev/null || echo '?')"
+echo "  commits of $TARGET not on origin/main: $(git rev-list --count "$TARGET" --not origin/main 2>/dev/null || echo '?')"
 
 # ---- 2. safety net ----------------------------------------------------------
 log "Safety net"
@@ -173,11 +173,11 @@ fi
 log "Checkout $TARGET"
 run git checkout "$TARGET"
 if [ "$DRY" = 1 ]; then
-    echo "  would be at $TO; our delta there vs upstream:"
-    git diff --stat upstream/main.."$TARGET" | tail -1
+    echo "  would be at $TO; delta there vs origin/main:"
+    git diff --stat origin/main.."$TARGET" | tail -1
 else
-    echo "  now at $(git rev-parse --short HEAD); our delta vs upstream:"
-    git diff --stat upstream/main..HEAD | tail -1
+    echo "  now at $(git rev-parse --short HEAD); delta vs origin/main:"
+    git diff --stat origin/main..HEAD | tail -1
 fi
 
 # 0.2.16 moved the Terminal into terminal/: the server, the venv and the run configs
@@ -296,12 +296,12 @@ ENGINE_EXE="$ENGINE_DIR/build-metal/strata"
 VISION_EXE="$ENGINE_DIR/build-vision/bin/strata-vision"
 # The version the binary answers, read from the ref rather than the working tree so
 # --dry-run answers for the tree it would move to. Since upstream 0c2f2afdc the Metal
-# engine prints the Mac package version compiled in from STRATA_VERSION in the metal
-# CMakeLists (engine/metal/ since 0.2.16, metal/ before) — pinned by upstream's own
-# test_tui2_023_versions — NOT the product's project(strata VERSION ...), which tracks
-# Control and never matched the metal binary's text.
-WANT=$(git show "$TARGET:engine/metal/CMakeLists.txt" 2>/dev/null | sed -n 's/.*STRATA_VERSION="\([^"]*\)".*/\1/p' | head -1)
-[ -n "$WANT" ] || WANT=$(git show "$TARGET:metal/CMakeLists.txt" 2>/dev/null | sed -n 's/.*STRATA_VERSION="\([^"]*\)".*/\1/p' | head -1)
+# engine prints the Mac package version compiled in from STRATA_METAL_VERSION in the
+# metal CMakeLists (engine/metal/ since 0.2.16, metal/ before), set with
+# set(STRATA_METAL_VERSION "...") — NOT the product's project(strata VERSION ...),
+# which tracks Control and never matched the metal binary's text.
+WANT=$(git show "$TARGET:engine/metal/CMakeLists.txt" 2>/dev/null | sed -n 's/.*set(STRATA_METAL_VERSION "\([^"]*\)".*/\1/p' | head -1)
+[ -n "$WANT" ] || WANT=$(git show "$TARGET:metal/CMakeLists.txt" 2>/dev/null | sed -n 's/.*set(STRATA_METAL_VERSION "\([^"]*\)".*/\1/p' | head -1)
 if [ "$DRY" = 1 ]; then
     echo "  $VENV/bin/python $SELF_DIR/strata-build --root $REPO    # engine + encoder, expected engine $WANT"
 elif [ -f "$SELF_DIR/strata-build" ]; then
@@ -340,28 +340,7 @@ else
     echo "  engine and encoder answer; the model is loaded by the start, which is a step of its own"
 fi
 
-# ---- 8. the baseline --------------------------------------------------------
-# The merged branch becomes the baseline, and this is the point where it is earned: the
-# build and the smoke test have passed, so a failure in a chained start (--up) is a start
-# failure, not a bad tree. `next` is where the next catch-up worktree is seeded from, so
-# leave it on the tree that is now live. Fast-forward only, and only for a catchup/*
-# branch - a sha or tag checkout moves nothing.
-log "Baseline"
-case "$TARGET" in
-    catchup/*)
-        if ! git merge-base --is-ancestor next "$TARGET" 2>/dev/null; then
-            echo "  next has diverged from $TARGET; left alone (fast-forward only here)"
-        elif [ "$DRY" = 1 ] || git branch -f next "$TARGET" 2>/dev/null; then
-            echo "  + git branch -f next $TARGET"
-            echo "  next now points at $TARGET: the next catch-up seeds from this tree"
-        else
-            held=$(git worktree list --porcelain | awk '/^worktree /{w=$2} $1 == "branch" && $2 == "refs/heads/next" {print w}')
-            echo "  next is used by the worktree ${held:-at another path}; end that checkout first:"
-            echo "    git worktree remove ${held:-<path>} && git branch -f next $TARGET"
-        fi ;;
-esac
-
-# ---- 9. serve again, only when asked ----------------------------------------
+# ---- 8. serve again, only when asked ----------------------------------------
 # Not the default: the build is the long part and the start is the part that loads a
 # model into RAM, so they are two decisions, and this box usually wants the second one
 # made after pi is back. Rollback serves unconditionally, above: there the point of the
