@@ -5,6 +5,6 @@
   "license": "MIT",
   "description": "Strata + pi toolchain for Apple silicon: server control, launcher, telemetry, and the gates that check the scripts without an engine",
   "scripts": {
-    "test": "ls tests/*.sh > /dev/null && for f in tests/*.sh; do sh \"$f\" || exit 1; done"
+    "test": "bash tests/run-all.sh"
   }
 }
